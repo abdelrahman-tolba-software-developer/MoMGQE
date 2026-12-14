@@ -618,7 +618,7 @@ class ByteLevelBPETokenizer:
                 )
             if self.decode(ids) != digit:
                 raise ValueError(f"digit id {self._digit_ids[index]} MUST decode back to {digit!r}")
-        for reserved in (self._pad_id, self._bos_id, self._eos_id):
+        for reserved in (_PAD_ID, _BOS_ID, _EOS_ID):
             if reserved in self.encode("the quick brown fox 1234"):
                 raise ValueError("a reserved id MUST NOT be produced by encoding ordinary text")
         for value in range(BYTE_VOCAB_SIZE):
@@ -1227,7 +1227,22 @@ def load_tokenizer(path: str | Path) -> Tokenizer:
     """
     target = Path(path)
     if target.suffix == ".model":
-        return SentencePieceTokenizer(target)
+        if target.is_file():
+            return SentencePieceTokenizer(target)
+        # A run configured for SentencePiece but built on a machine without it falls back to
+        # the byte-level BPE artifact written next to the missing .model (docs/02 §14).
+        model_sidecar = target.with_suffix(".json")
+        if model_sidecar.is_file():
+            _LOGGER.warning(
+                "tokenizer path %s has no '.model' file; loading the byte-level BPE sidecar "
+                "%s. The backend and artifact hash MUST be recorded in the run config",
+                target,
+                model_sidecar,
+            )
+            return ByteLevelBPETokenizer(model_sidecar)
+        raise FileNotFoundError(
+            f"no tokenizer artifact found: expected {target} or its '.json' sidecar {model_sidecar}"
+        )
     if target.suffix == ".json":
         return ByteLevelBPETokenizer(target)
     sidecar = target.with_suffix(".json")

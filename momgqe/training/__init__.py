@@ -11,6 +11,7 @@ code that trains imports :mod:`momgqe.training` explicitly.
 
 from __future__ import annotations
 
+from momgqe.training.checkpoint import build_manifest, load_checkpoint, save_checkpoint, write_manifest
 from momgqe.training.loop import Trainer
 from momgqe.training.loss import LossOutput, combined_loss
 from momgqe.training.optim import build_adamw, param_groups
@@ -21,6 +22,10 @@ __all__ = [
     "Trainer",
     "WarmupCosineSchedule",
     "build_adamw",
+    "build_manifest",
     "combined_loss",
+    "load_checkpoint",
     "param_groups",
+    "save_checkpoint",
+    "write_manifest",
 ]

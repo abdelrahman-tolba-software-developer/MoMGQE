@@ -22,6 +22,8 @@ and wires onto a real data pipeline by passing that pipeline's batches to :meth:
 
 from __future__ import annotations
 
+import math
+from pathlib import Path
 from typing import Callable, Dict, Iterable, Optional, Tuple
 
 import torch
@@ -30,6 +32,8 @@ from torch import nn
 from momgqe.config.schema import RunConfig
 from momgqe.quantization.invariants import check_all_invariants
 from momgqe.quantization.layers import BitLinear, Int8Linear
+from momgqe.training.checkpoint import load_checkpoint as _load_checkpoint
+from momgqe.training.checkpoint import save_checkpoint as _save_checkpoint
 from momgqe.training.loss import combined_loss
 from momgqe.training.optim import build_adamw
 from momgqe.training.schedule import WarmupCosineSchedule
@@ -58,6 +62,8 @@ class Trainer:
         self.schedule = WarmupCosineSchedule(
             cfg.training.optim.lr, cfg.training.optim.min_lr_ratio, cfg.training.schedule
         )
+        self.base_lr = float(cfg.training.optim.lr)
+        self.min_lr = float(cfg.training.optim.lr) * float(cfg.training.optim.min_lr_ratio)
         self.max_norm = float(cfg.training.optim.grad_clip_max_norm)
         self.lambda_balance = float(cfg.moe.aux_loss_coefficient)
         self.grad_accum = max(int(cfg.training.gradient_accumulation_steps), 1)
@@ -209,6 +215,94 @@ class Trainer:
                 )
                 checked += 1
         _LOGGER.debug("checked quantization invariants on %d layers", checked)
+
+    def save_checkpoint(
+        self,
+        path: str | Path,
+        *,
+        dataset_hash: Optional[str] = None,
+        tokenizer_hash: Optional[str] = None,
+        extra: Optional[Dict[str, object]] = None,
+    ) -> Path:
+        """Persist a resumable checkpoint of this trainer (docs/03 §11.2).
+
+        Args:
+            path: Destination ``.pt`` file.
+            dataset_hash: Dataset artifact hash for provenance.
+            tokenizer_hash: Tokenizer artifact hash.
+            extra: Additional serializable fields.
+
+        Returns:
+            The path written.
+        """
+        return _save_checkpoint(
+            self, path, dataset_hash=dataset_hash, tokenizer_hash=tokenizer_hash, extra=extra
+        )
+
+    def resume(
+        self, path: str | Path, *, map_location: str = "cpu", restore_optimizer: bool = True
+    ) -> int:
+        """Restore weights/optimizer/step so training continues from ``global_step``.
+
+        Args:
+            path: The checkpoint ``.pt`` file.
+            map_location: Device to remap storage onto.
+            restore_optimizer: When ``False`` only weights are loaded.
+
+        Returns:
+            The restored ``global_step``.
+        """
+        return _load_checkpoint(
+            path, self, map_location=map_location, restore_optimizer=restore_optimizer
+        )
+
+    @torch.no_grad()
+    def evaluate(
+        self, batches: Iterable[Tuple[torch.Tensor, torch.Tensor]], max_batches: int = 50
+    ) -> Dict[str, float]:
+        """Compute held-out cross-entropy, perplexity, and routing telemetry (docs/08 §4).
+
+        Args:
+            batches: An iterable of ``(inputs, targets)`` validation micro-batches.
+            max_batches: Cap on how many batches to score.
+
+        Returns:
+            ``{"val_loss", "val_ce", "val_ppl", "aux_loss"}`` plus averaged ``routing_*``
+            metrics. ``val_ppl`` is ``exp(val_ce)``.
+        """
+        self.model.eval()
+        n = 0
+        ce_sum = 0.0
+        loss_sum = 0.0
+        aux_sum = 0.0
+        routing: Dict[str, float] = {}
+        for inputs, targets in batches:
+            if n >= max_batches:
+                break
+            inputs = inputs.to(self.device)
+            targets = targets.to(self.device)
+            with autocast_context(self.device, self.cfg.training.amp_dtype):
+                logits, raw_aux, metrics = self.model(inputs)
+                out = combined_loss(
+                    logits, targets, raw_aux, self.lambda_balance, ignore_index=self._pad_id()
+                )
+            ce_sum += float(out.ce)
+            loss_sum += float(out.total)
+            aux_sum += float(out.aux_loss)
+            for key, value in metrics.items():
+                routing[key] = routing.get(key, 0.0) + float(value)
+            n += 1
+        if n == 0:
+            return {"val_loss": float("nan"), "val_ce": float("nan"), "val_ppl": float("nan")}
+        ce = ce_sum / n
+        result: Dict[str, float] = {
+            "val_loss": loss_sum / n,
+            "val_ce": ce,
+            "val_ppl": math.exp(min(ce, 50.0)),
+            "aux_loss": aux_sum / n,
+        }
+        result.update({f"routing_{k}": v / n for k, v in routing.items()})
+        return result
 
     def _pad_id(self) -> Optional[int]:
         """Return the pad token id to ignore in the loss, if the config defines one.
