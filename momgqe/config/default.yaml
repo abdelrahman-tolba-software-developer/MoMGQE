@@ -1,0 +1,199 @@
+# =============================================================================
+# MoMGQE reference configuration
+#
+# This file is the base configuration for every run. It reproduces the reference
+# configuration of docs/README.md §3 (manuscript Appendix A) and extends it with the
+# fields this scaffolding adds. `load_config(None)` loads this file; every field is
+# written back out by `save_config`, because docs/03 §11.2 requires the FULL resolved
+# config in a checkpoint, not just the overrides.
+#
+# -----------------------------------------------------------------------------
+# Decisions the documentation leaves open (recorded here, per docs/README.md §4:
+# a SHOULD-level deviation MUST be recorded in the run config)
+# -----------------------------------------------------------------------------
+#
+#   vocab_size: 8000
+#       docs/02 §13 recommends 8,000 (it halves non-expert memory versus 16k and leaves
+#       headroom for reserved digit tokens). The 16000 in docs/README.md §3 is an
+#       explicit placeholder "inside the specified 8k-32k range", not a choice.
+#
+#   rms_norm_eps: 1.0e-5
+#       docs/01 does not specify the epsilon. 1e-5 is the conventional value, and
+#       docs/01 §11.3 requires it to be added INSIDE the square root.
+#
+#   positional_encoding: rope, rope_base: 10000.0
+#       docs/01 §7.5 states that the manuscript does not specify a positional encoding.
+#       RoPE is the recommended path (relative-position awareness, no extra parameters,
+#       KV-cache friendly) and MUST be recorded in the run config and held IDENTICAL
+#       across variants A, B, and C, or the memory-matched comparison is confounded.
+#
+#   betas: [0.9, 0.95]
+#       docs/03 §6.2 gives beta1 = 0.9 and a range 0.95..0.999 for beta2. 0.95 is the
+#       common LLM choice because the second-moment estimate adapts faster when gradient
+#       magnitudes shift abruptly (warmup end, router reorganisation).
+#
+#   ternary_eps: 1.0e-5
+#       docs/04 §8.1 writes the guard as "e.g. 1e-8", while the design-doc Step 3
+#       reference code uses 1e-5. The concrete reference code wins as the default.
+#
+#   rounding_mode: round_half_to_even
+#       docs/04 §6.4 requires the rounding mode to be recorded and kept identical across
+#       variants. torch.round is round-half-to-even, which is unbiased.
+#
+#   eval_interval: 500
+#       docs/03 §11.1 says "every eval interval" without giving a number.
+#
+#   warmup_steps: 1000, lr: 6.0e-4
+#       docs/03 documents ranges only (warmup 500..2000 steps, lr 3e-4..1e-3). The
+#       learning rate MUST be swept per precision variant (docs/03 §6.5) rather than
+#       assumed identical, so this is a starting point, not a validated value.
+#
+#   exact_task_ratio: 0.15
+#       docs/03 §2.5 recommends "start at ~15%" and holding the ratio identical across
+#       variants A, B, and C.
+#
+#   Bit accounting: PHYSICAL INT2 (2 bits per ternary symbol) is the primary convention
+#       (docs/04 §9.3, docs/08 §7.3), because the three variants' budgets match exactly
+#       there (32 bit-units). Information-theoretic accounting (log2(3) ≈ 1.585 bits) is
+#       a secondary sensitivity check. The two are different quantities and MUST NOT be
+#       mixed in a single number.
+#
+# -----------------------------------------------------------------------------
+# Reference configuration, verbatim from docs/README.md §3 (Appendix A)
+# -----------------------------------------------------------------------------
+#
+# Kept as a comment because several Appendix A keys are NOT schema fields, and the loader
+# MUST raise ValueError on an unknown key rather than silently ignore a typo. The mapping
+# after each such key records where it went.
+#
+#   model:
+#     n_layers: 4
+#     d_model: 256
+#     n_heads: 4            # head_dim = d_model / n_heads = 64
+#     d_ff: 512             # SwiGLU hidden width, identical for both expert groups
+#     vocab_size: 16000     # placeholder inside the specified 8k-32k range
+#     context_length: 256
+#   moe:
+#     precise_experts: 2          # INT8 weights
+#     precise_weight_bits: 8      -> not a schema field; INT8 is 8 bits by definition
+#     ternary_experts: 8          # weights in {-1, 0, +1}
+#     ternary_values: [-1, 0, 1]  -> not a schema field; fixed by the ternary quantizer
+#     ternary_nominal_bits: 1.585 -> quantization.ternary_nominal_bits
+#     ternary_packed_bits: 2      -> quantization.ternary_packed_bits
+#     top_k: 2                    # global over all 10 experts
+#     router_precision: fp16
+#     aggregation_precision: fp16
+#   quantization:
+#     weight_int8: symmetric_per_output_channel
+#     activation_int8: symmetric_per_token
+#     ternary_scale: absmean
+#     training_mode: fake_quant_ste
+#   training:
+#     optimizer: AdamW             -> training.optim.optimizer (lowercase "adamw")
+#     master_weight_dtype: fp32
+#     aux_loss_coefficient: 0.01   -> moe.aux_loss_coefficient
+#     schedule: warmup_then_cosine -> training.schedule.name
+#     random_seeds: 3              -> protocol constant (>= 3 seeds per variant), not a
+#                                     per-run config field; enforced by the run harness
+#
+# =============================================================================
+
+run_id: momgqe-dev
+variant: C          # A = all-ternary, B = all-4-bit, C = MoMGQE mixed
+seed: 0
+
+model:
+  n_layers: 4
+  d_model: 256
+  n_heads: 4            # head_dim = d_model / n_heads = 64
+  d_ff: 512             # SwiGLU hidden width, identical for both expert groups
+  vocab_size: 8000      # docs/02 §13 recommendation; README §3's 16000 is a placeholder
+  context_length: 256
+  rms_norm_eps: 1.0e-5  # unspecified in docs/01; conventional value, inside the sqrt
+  positional_encoding: rope
+  rope_base: 10000.0
+  tie_word_embeddings: false   # structurally forbidden: INT8 embedding vs FP16 head
+
+moe:
+  precise_experts: 2          # INT8 weights, indices 0..precise_experts-1
+  ternary_experts: 8          # weights in {-1, 0, +1}, the remaining indices
+  top_k: 2                    # global over all 10 experts, never per group
+  router_precision: fp16
+  aggregation_precision: fp16
+  router_input_dtype: fp32    # the reference implementation casts router input to FP32
+  capacity_factor: null       # null = no capacity limit and no token dropping
+  aux_loss_coefficient: 0.01  # lambda_balance
+
+quantization:
+  weight_int8: symmetric_per_output_channel
+  activation_int8: symmetric_per_token
+  ternary_scale: absmean
+  training_mode: fake_quant_ste
+  ternary_eps: 1.0e-5   # design-doc Step 3 default; docs/04 §8.1 writes "e.g. 1e-8"
+  int8_eps: 1.0e-8
+  int8_weight_qmin: -127
+  int8_weight_qmax: 127
+  int8_act_qmin: -128
+  int8_act_qmax: 127
+  quantize_embedding: true   # per-row INT8, applied at lookup
+  quantize_attention: true   # Q/K/V/O INT8 weights + per-token INT8 activations
+  rounding_mode: round_half_to_even   # torch.round; MUST be recorded in the run manifest
+  ternary_nominal_bits: 1.585  # information-theoretic: log2(3); NOT a byte cost
+  ternary_packed_bits: 2       # physical fixed-width INT2 container
+
+training:
+  micro_batch_size: 32         # B
+  gradient_accumulation_steps: 1
+  seq_len: 256                 # T
+  max_steps: 122070            # 1,000M tokens / 8,192 tokens per step
+  eval_interval: 500
+  log_interval: 1
+  checkpoint_interval: 2000
+  seed: 0
+  amp_dtype: fp16              # the spec chooses FP16, not BF16, hence loss scaling
+  master_weight_dtype: fp32
+  device: auto
+  compile: false
+  output_dir: artifacts/runs
+  optim:
+    optimizer: adamw
+    lr: 6.0e-4               # within the documented 3e-4..1e-3 range; MUST be swept
+    min_lr_ratio: 0.1        # min_lr = min_lr_ratio * lr
+    betas: [0.9, 0.95]       # docs/03 §6.2 gives 0.95..0.999 for beta2
+    eps: 1.0e-8
+    weight_decay: 0.1
+    router_weight_decay: 0.1
+    grad_clip_max_norm: 1.0
+  schedule:
+    name: warmup_then_cosine
+    warmup_steps: 1000       # documented range 500..2000
+    total_steps: 122070
+  loss_scaling:
+    enabled: true            # REQUIRED because the spec chooses FP16, not BF16
+    init_scale: 65536.0       # 2**16
+    growth_factor: 2.0
+    backoff_factor: 0.5
+    growth_interval: 2000
+
+data:
+  corpus: tinystories
+  raw_corpus_path: artifacts/raw
+  tokenizer_path: artifacts/tokenizer/momgqe_bpe.model
+  train_tokens_path: artifacts/data/train_tokens.uint16.bin
+  val_tokens_path: artifacts/data/val_tokens.uint16.bin
+  test_tokens_path: artifacts/data/test_tokens.uint16.bin
+  exact_train_path: artifacts/data/exact_train.bin
+  exact_val_path: artifacts/data/exact_val.bin
+  meta_path: artifacts/data/meta.json
+  split: [0.98, 0.01, 0.01]   # train/val/test, split BY DOCUMENT, never by token
+  split_seed: 1234
+  exact_task_ratio: 0.15      # docs/03 §2.5 "start at ~15%", identical across variants
+  exact_num_train: 200000
+  exact_num_val: 2000
+  pad_token: "<pad>"
+  bos_token: "<bos>"
+  eos_token: "<eos>"
+  # The tokenizer vocabulary size is pinned by the data pipeline, not by this file.
+  # null means "unpinned": when it is set it MUST equal model.vocab_size, and a mismatch
+  # raises in RunConfig.validate() because it would invalidate the A/B/C comparison.
+  vocab_size: null

@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "momgqe"
+version = "0.1.0"
+description = "MoMGQE: mixed-precision Mixture-of-Experts LM (INT8 + ternary experts)"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.1",
+    "numpy>=1.24",
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+tokenizer = ["sentencepiece>=0.1.99"]
+dev = ["pytest>=7.4", "ruff>=0.4", "mypy>=1.8"]
+
+[tool.setuptools.packages.find]
+include = ["momgqe*"]
+exclude = ["tests*", "docs*", "artifacts*", "scripts*"]
+
+# default.yaml is loaded by momgqe.config.loader when no path is supplied, so it MUST
+# ship inside the installed package (it is data, not a module).
+[tool.setuptools.package-data]
+momgqe = ["config/*.yaml"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+select = ["E", "F", "I", "UP", "B", "SIM", "N", "D"]
+ignore = ["D203", "D213"]
+
+[tool.ruff.per-file-ignores]
+# tests/__init__.py is an intentionally empty package marker.
+"tests/__init__.py" = ["D104"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.mypy]
+python_version = "3.10"
+warn_unused_ignores = true
+disallow_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = ["torch.*", "sentencepiece.*", "yaml.*"]
+ignore_missing_imports = true
