@@ -3,9 +3,9 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "momgqe"
+name = "momqge"
 version = "0.1.0"
-description = "MoMGQE: mixed-precision Mixture-of-Experts LM (INT8 + ternary experts)"
+description = "MoMQGE: Mixture of Mixed-Quantized Gated Experts - mixed-precision MoE LM (INT8 + ternary experts)"
 requires-python = ">=3.10"
 dependencies = [
     "torch>=2.1",
@@ -18,13 +18,13 @@ tokenizer = ["sentencepiece>=0.1.99"]
 dev = ["pytest>=7.4", "ruff>=0.4", "mypy>=1.8"]
 
 [tool.setuptools.packages.find]
-include = ["momgqe*"]
+include = ["momqge*"]
 exclude = ["tests*", "docs*", "artifacts*", "scripts*"]
 
-# default.yaml is loaded by momgqe.config.loader when no path is supplied, so it MUST
+# default.yaml is loaded by momqge.config.loader when no path is supplied, so it MUST
 # ship inside the installed package (it is data, not a module).
 [tool.setuptools.package-data]
-momgqe = ["config/*.yaml"]
+momqge = ["config/*.yaml"]
 
 [tool.ruff]
 line-length = 100

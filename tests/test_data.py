@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from momgqe.config.schema import (
+from momqge.config.schema import (
     DataConfig,
     ModelConfig,
     MoEConfig,
@@ -13,9 +13,9 @@ from momgqe.config.schema import (
     RunConfig,
     TrainingConfig,
 )
-from momgqe.data.build import build_dataset, discover_documents
-from momgqe.data.dataset import PackedDataset
-from momgqe.data.packing import (
+from momqge.data.build import build_dataset, discover_documents
+from momqge.data.dataset import PackedDataset
+from momqge.data.packing import (
     load_token_array,
     make_windows,
     pack_documents,

@@ -2,7 +2,7 @@
 
 The pipeline is: discover documents -> split BY DOCUMENT -> (optionally train a) tokenizer ->
 encode each split -> pack into a flat ``uint16`` stream -> write ``train/val/test`` bins and a
-self-describing ``meta.json``. After this runs, :class:`momgqe.data.dataset.PackedDataset`
+self-describing ``meta.json``. After this runs, :class:`momqge.data.dataset.PackedDataset`
 memory-maps the bins and the trainer never touches raw text again.
 
 Document discovery reads ``*.txt`` files under ``raw_dir`` (recursively). ``separator`` splits a
@@ -20,16 +20,16 @@ import re
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Sequence
 
-from momgqe.config.schema import RunConfig
-from momgqe.data.packing import pack_documents, save_token_array, split_documents, write_meta
-from momgqe.data.tokenizer import (
+from momqge.config.schema import RunConfig
+from momqge.data.packing import pack_documents, save_token_array, split_documents, write_meta
+from momqge.data.tokenizer import (
     ByteLevelBPETokenizer,
     SentencePieceTokenizer,
     Tokenizer,
     load_tokenizer,
     sentencepiece_available,
 )
-from momgqe.utils.logging import get_logger
+from momqge.utils.logging import get_logger
 
 __all__ = ["build_dataset", "discover_documents", "iter_tokenized"]
 

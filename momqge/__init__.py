@@ -1,10 +1,10 @@
-"""MoMGQE — a mixed-precision Mixture-of-Experts language model.
+"""MoMQGE — Mixture of Mixed-Quantized Gated Experts: a mixed-precision MoE language model.
 
 The design pairs a small pool of INT8 routed experts with a larger pool of ternary
 (``{-1, 0, +1}``) routed experts under a single global FP16 top-2 router, with INT8
 embedding and attention, and FP16 router, aggregation, and LM head (docs/README.md §3).
 
-MoMGQE is a *proposed* architecture and evaluation protocol: no benchmark numbers are
+MoMQGE is a *proposed* architecture and evaluation protocol: no benchmark numbers are
 claimed anywhere in this package. Any statement of the form "X improves Y" is a
 pre-registered HYPOTHESIS that requires multi-seed controlled experiments to support
 (docs/README.md status caveat, docs/08 §9).
@@ -16,7 +16,7 @@ subpackages and are imported explicitly by the code that needs them.
 
 from __future__ import annotations
 
-from momgqe.config import (
+from momqge.config import (
     DataConfig,
     ModelConfig,
     MoEConfig,

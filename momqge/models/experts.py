@@ -1,4 +1,4 @@
-"""SwiGLU experts for both precision pools of the MoMGQE MoE (docs/01 §9).
+"""SwiGLU experts for both precision pools of the MoMQGE MoE (docs/01 §9).
 
 An expert is the bias-free SwiGLU feedforward
 
@@ -12,9 +12,9 @@ the ONLY difference between an INT8 and a ternary expert is the weight quantizer
 
 ``precision`` selects the quantizer of all three matrices:
 
-* ``"int8"``  -> :class:`~momgqe.quantization.layers.Int8Linear` (per-output-channel INT8
+* ``"int8"``  -> :class:`~momqge.quantization.layers.Int8Linear` (per-output-channel INT8
   weights, per-token INT8 activations) for the precise pool;
-* ``"ternary"`` -> :class:`~momgqe.quantization.layers.BitLinear` (abs-mean per-tensor
+* ``"ternary"`` -> :class:`~momqge.quantization.layers.BitLinear` (abs-mean per-tensor
   ternary weights, per-token INT8 activations) for the ternary pool.
 
 Bias is rejected everywhere (docs/01 §8.2): the quantized layers already refuse ``bias=True``.
@@ -26,7 +26,7 @@ from typing import Literal
 
 from torch import Tensor, nn
 
-from momgqe.quantization.layers import BitLinear, Int8Linear
+from momqge.quantization.layers import BitLinear, Int8Linear
 
 __all__ = ["SwiGLUExpert", "EXPERT_PARAM_PRECISIONS"]
 

@@ -5,8 +5,8 @@ from __future__ import annotations
 import pytest
 import torch
 
-from momgqe.inference import generate
-from momgqe.models import build_model
+from momqge.inference import generate
+from momqge.models import build_model
 from tests.test_models import _tiny_cfg
 
 VOCAB = 64

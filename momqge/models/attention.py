@@ -1,10 +1,10 @@
-"""Causal multi-head self-attention for MoMGQE (docs/01 §9).
+"""Causal multi-head self-attention for MoMQGE (docs/01 §9).
 
 The block is pre-norm: the caller normalizes before entering :meth:`CausalSelfAttention.
 forward`. Inside, the four projections follow the mixed-precision map of docs/01 §9:
 
 * Q, K, V, O are INT8 fake-quantized (per-output-channel weights, per-token activations)
-  via :class:`~momgqe.quantization.layers.Int8Linear` when ``quantize_attention`` is set,
+  via :class:`~momqge.quantization.layers.Int8Linear` when ``quantize_attention`` is set,
   and plain FP ``nn.Linear`` otherwise (variant B keeps the same geometry but a different
   expert precision; the attention path is identical across variants so only the expert
   pool is confounded);
@@ -25,8 +25,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from momgqe.models.rope import RoPE
-from momgqe.quantization.layers import Int8Linear
+from momqge.models.rope import RoPE
+from momqge.quantization.layers import Int8Linear
 
 __all__ = ["CausalSelfAttention"]
 
@@ -56,7 +56,7 @@ class CausalSelfAttention(nn.Module):
                 plain FP ``nn.Linear`` (``quantization.quantize_attention``).
             weight_eps: Per-output-channel INT8 weight scale floor (INT8 projections only).
             act_eps: Per-token INT8 activation scale floor (INT8 projections only).
-            rope: Shared :class:`~momgqe.models.rope.RoPE` table, or ``None`` to disable
+            rope: Shared :class:`~momqge.models.rope.RoPE` table, or ``None`` to disable
                 rotation (``model.positional_encoding`` is ``"none"``).
 
         Raises:

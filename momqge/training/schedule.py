@@ -1,4 +1,4 @@
-"""Learning-rate schedule for MoMGQE (docs/03 §7).
+"""Learning-rate schedule for MoMQGE (docs/03 §7).
 
 The reference schedule is warmup then cosine decay:
 
@@ -20,7 +20,7 @@ import math
 
 import torch
 
-from momgqe.config.schema import ScheduleConfig
+from momqge.config.schema import ScheduleConfig
 
 __all__ = ["WarmupCosineSchedule"]
 

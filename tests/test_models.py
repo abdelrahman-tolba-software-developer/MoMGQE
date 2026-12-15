@@ -1,4 +1,4 @@
-"""Tests for the MoMGQE model architecture (docs/01 §9, docs/05 §6).
+"""Tests for the MoMQGE model architecture (docs/01 §9, docs/05 §6).
 
 Everything asserted here is a numerical or shape contract on FP32/FP16 tensors. No memory or
 speed claim is made: fake quantization saves nothing (docs/04 §7.1), so the quantized layers
@@ -11,7 +11,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from momgqe.config.schema import (
+from momqge.config.schema import (
     DataConfig,
     ModelConfig,
     MoEConfig,
@@ -19,8 +19,8 @@ from momgqe.config.schema import (
     RunConfig,
     TrainingConfig,
 )
-from momgqe.models import (
-    MoMGQE,
+from momqge.models import (
+    MoMQGE,
     CausalSelfAttention,
     MoELayer,
     RMSNorm,
@@ -201,7 +201,7 @@ def test_build_model_shape_and_first_loss_anchor() -> None:
     torch.manual_seed(SEED)
     cfg = _tiny_cfg()
     model = build_model(cfg)
-    assert isinstance(model, MoMGQE)
+    assert isinstance(model, MoMQGE)
     ids = torch.randint(0, cfg.model.vocab_size, (4, 12))
     model.eval()
     with torch.no_grad():

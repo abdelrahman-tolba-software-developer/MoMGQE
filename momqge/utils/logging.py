@@ -1,4 +1,4 @@
-"""Logging helpers for MoMGQE.
+"""Logging helpers for MoMQGE.
 
 Library code MUST NOT call ``print()``; it MUST use the logger returned by
 :func:`get_logger` so that every run emits the telemetry docs/03 §11.1 requires and so
@@ -6,7 +6,7 @@ that a single call to :func:`setup_logging` redirects the whole package.
 
 Two sinks are provided:
 
-* the standard :mod:`logging` hierarchy, rooted at the ``momgqe`` package logger;
+* the standard :mod:`logging` hierarchy, rooted at the ``momqge`` package logger;
 * :class:`JsonlMetricWriter`, an append-only JSON Lines sink for the per-step metrics
   that docs/03 §11.2 stores under ``metrics/`` in a checkpoint.
 """
@@ -23,7 +23,7 @@ from typing import Any, TextIO
 
 __all__ = ["JsonlMetricWriter", "get_logger", "setup_logging"]
 
-_PACKAGE_LOGGER_NAME = "momgqe"
+_PACKAGE_LOGGER_NAME = "momqge"
 _LOG_FORMAT = "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"
 _DATE_FORMAT = "%Y-%m-%dT%H:%M:%S%z"
 
@@ -91,7 +91,7 @@ def _attach_file_handler(logger: logging.Logger, log_file: str | Path) -> None:
 
 
 def setup_logging(level: int = logging.INFO, log_file: str | Path | None = None) -> None:
-    """Configure the ``momgqe`` package logger.
+    """Configure the ``momqge`` package logger.
 
     Calling this repeatedly is safe: handlers are only added when missing, so a second
     call with a different level changes the level without duplicating output.

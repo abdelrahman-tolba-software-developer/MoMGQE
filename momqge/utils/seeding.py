@@ -1,4 +1,4 @@
-"""Deterministic seeding helpers for MoMGQE.
+"""Deterministic seeding helpers for MoMQGE.
 
 docs/03 §11.2 requires the seeds of *every* RNG (python, numpy, framework, cuda) in the
 checkpoint manifest, and docs/03 §4.4 requires the batch sampler to be seeded from

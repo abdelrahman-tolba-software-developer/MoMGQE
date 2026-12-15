@@ -1,4 +1,4 @@
-"""Tests for the MoMGQE training package (docs/03 §6-§9).
+"""Tests for the MoMQGE training package (docs/03 §6-§9).
 
 These exercise the optimizer parameter-group policy, the warmup-then-cosine schedule, the
 combined loss decomposition, and one real end-to-end ``Trainer`` step on synthetic batches.
@@ -15,10 +15,10 @@ import math
 import pytest
 import torch
 
-from momgqe.config.schema import OptimConfig, ScheduleConfig
-from momgqe.models import build_model
-from momgqe.quantization.layers import QuantEmbedding
-from momgqe.training import Trainer, WarmupCosineSchedule, combined_loss, param_groups
+from momqge.config.schema import OptimConfig, ScheduleConfig
+from momqge.models import build_model
+from momqge.quantization.layers import QuantEmbedding
+from momqge.training import Trainer, WarmupCosineSchedule, combined_loss, param_groups
 
 from tests.test_models import _tiny_cfg
 
@@ -51,7 +51,7 @@ def test_param_groups_partition_by_decay_rule() -> None:
 
 def test_build_adamw_rejects_non_adamw() -> None:
     """Only AdamW is part of the reference design; another optimizer raises."""
-    from momgqe.training import build_adamw
+    from momqge.training import build_adamw
 
     model = build_model(_tiny_cfg())
     bad = OptimConfig(optimizer="sgd")

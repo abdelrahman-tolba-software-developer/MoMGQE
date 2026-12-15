@@ -1,4 +1,4 @@
-"""The MoMGQE QAT training loop skeleton (docs/03 §9).
+"""The MoMQGE QAT training loop skeleton (docs/03 §9).
 
 One optimizer step performs, in order (docs/03 §9.1):
 
@@ -29,16 +29,16 @@ from typing import Callable, Dict, Iterable, Optional, Tuple
 import torch
 from torch import nn
 
-from momgqe.config.schema import RunConfig
-from momgqe.quantization.invariants import check_all_invariants
-from momgqe.quantization.layers import BitLinear, Int8Linear
-from momgqe.training.checkpoint import load_checkpoint as _load_checkpoint
-from momgqe.training.checkpoint import save_checkpoint as _save_checkpoint
-from momgqe.training.loss import combined_loss
-from momgqe.training.optim import build_adamw
-from momgqe.training.schedule import WarmupCosineSchedule
-from momgqe.utils.device import autocast_context, resolve_device
-from momgqe.utils.logging import get_logger
+from momqge.config.schema import RunConfig
+from momqge.quantization.invariants import check_all_invariants
+from momqge.quantization.layers import BitLinear, Int8Linear
+from momqge.training.checkpoint import load_checkpoint as _load_checkpoint
+from momqge.training.checkpoint import save_checkpoint as _save_checkpoint
+from momqge.training.loss import combined_loss
+from momqge.training.optim import build_adamw
+from momqge.training.schedule import WarmupCosineSchedule
+from momqge.utils.device import autocast_context, resolve_device
+from momqge.utils.logging import get_logger
 
 __all__ = ["Trainer"]
 
@@ -46,14 +46,14 @@ _LOGGER = get_logger(__name__)
 
 
 class Trainer:
-    """Owns the optimizer, schedule, loss scaler, and step logic for one MoMGQE run."""
+    """Owns the optimizer, schedule, loss scaler, and step logic for one MoMQGE run."""
 
     def __init__(self, cfg: RunConfig, model: nn.Module) -> None:
         """Move the model to the resolved device and build the training state.
 
         Args:
             cfg: The resolved run configuration.
-            model: A :class:`~momgqe.models.transformer.MoMGQE` (or compatible) instance.
+            model: A :class:`~momqge.models.transformer.MoMQGE` (or compatible) instance.
         """
         self.cfg = cfg
         self.device = resolve_device(cfg.training.device)
@@ -189,8 +189,8 @@ class Trainer:
     def check_invariants(self, tol: Optional[float] = None) -> None:
         """Assert the fake-quant invariants on every quantized weight in the model.
 
-        Walks :class:`~momgqe.quantization.layers.BitLinear` and
-        :class:`~momgqe.quantization.layers.Int8Linear` modules and checks the dequantized
+        Walks :class:`~momqge.quantization.layers.BitLinear` and
+        :class:`~momqge.quantization.layers.Int8Linear` modules and checks the dequantized
         weight against its scale (invariants A1-A5, docs/04 §8.5). Called inside the loop in
         debug/short runs; a no-op when the model has no quantized layers.
 

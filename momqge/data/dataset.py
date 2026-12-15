@@ -1,15 +1,15 @@
-"""Packed-window dataset and batch iterator for MoMGQE (docs/03 §4).
+"""Packed-window dataset and batch iterator for MoMQGE (docs/03 §4).
 
 :class:`PackedDataset` turns a flat token stream into ``[N, T]`` input/target window tensors
 once, then serves batches. The batch order for each epoch is seeded from
-``(run_seed, epoch)`` via :func:`momgqe.utils.seeding.sampler_seed` so that (docs/03 §4.4):
+``(run_seed, epoch)`` via :func:`momqge.utils.seeding.sampler_seed` so that (docs/03 §4.4):
 
 * each epoch shuffles differently;
 * the order is IDENTICAL across variants A/B/C for the same run seed (the comparison is
   confounded if the variants see different data order);
 * a resumed run reproduces the remaining order by replaying the epoch counter.
 
-Batches are returned as CPU ``long`` tensors; :meth:`momgqe.training.loop.Trainer.training_step`
+Batches are returned as CPU ``long`` tensors; :meth:`momqge.training.loop.Trainer.training_step`
 moves them to the training device. The default ``drop_last=True`` keeps every batch exactly
 ``B`` sequences so the global token batch stays constant, matching the token-budget analysis of
 docs/07 §12.
@@ -23,8 +23,8 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from momgqe.data.packing import make_windows
-from momgqe.utils.seeding import sampler_seed
+from momqge.data.packing import make_windows
+from momqge.utils.seeding import sampler_seed
 
 __all__ = ["PackedDataset"]
 
@@ -37,7 +37,7 @@ class PackedDataset:
 
         Args:
             stream: 1-D token id array, e.g. loaded by
-                :func:`momgqe.data.packing.load_token_array`.
+                :func:`momqge.data.packing.load_token_array`.
             seq_len: Context length ``T``.
 
         Raises:

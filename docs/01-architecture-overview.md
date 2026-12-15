@@ -1,7 +1,7 @@
 # 01 — Architecture Overview
 
 How a decoder-only Transformer language model is built, component by component, ending with the exact
-block structure that MoMGQE specifies.
+block structure that **MoMQGE** — *Mixture of Mixed-Quantized Gated Experts* — specifies.
 
 **Prerequisites:** none. This is the entry point.
 **Related:** [02 Tokenization & Embeddings](02-tokenization-and-embeddings.md) for what feeds the
@@ -20,11 +20,12 @@ block; [05 Mixture of Experts](05-mixture-of-experts.md) for the feed-forward ha
 6. [Causal masking](#6-causal-masking)
 7. [Positional encoding](#7-positional-encoding)
 8. [Feed-forward networks and SwiGLU](#8-feed-forward-networks-and-swiglu)
-9. [The complete MoMGQE block](#9-the-complete-momgqe-block)
+9. [The complete MoMQGE block](#9-the-complete-momqge-block)
 10. [Parameter counting for the starter configuration](#10-parameter-counting-for-the-starter-configuration)
 11. [Numerical stability notes](#11-numerical-stability-notes)
 12. [Failure modes and design tensions](#12-failure-modes-and-design-tensions)
-13. [Checklist](#13-checklist)
+13. [v2: MoMQGE-LP learnable-precision heterogeneous MoE (proposed)](#13-v2-momqge-lp-learnable-precision-heterogeneous-moe-proposed)
+14. [Checklist](#14-checklist)
 
 ---
 
@@ -81,18 +82,25 @@ Every arrow above is a tensor reshape or a matrix multiply. There is no recurren
 convolution in the mainstream decoder-only design; the entire temporal mixing happens inside
 attention.
 
-### 1.3 What MoMGQE changes and what it does not
+### 1.3 What MoMQGE changes and what it does not
 
-MoMGQE is **not** a new backbone. It keeps the standard decoder-only Transformer and modifies two
+MoMQGE is **not** a new backbone. It keeps the standard decoder-only Transformer and modifies two
 things:
 
-| Aspect | Standard dense Transformer | MoMGQE |
+| Aspect | Standard dense Transformer | MoMQGE |
 |---|---|---|
 | Feed-forward sublayer | One FFN, all tokens use it | 10 experts (2 INT8 + 8 ternary); a router picks 2 per token |
 | Weight precision | Uniform (FP16/BF16/FP32) | Per-component: INT8 embedding+attention, FP16 router/aggregation/head, mixed INT8+ternary experts |
 
 Everything else in this document — attention, norms, residuals, positional encoding — is standard
 and is described so that the *differences* can be understood precisely.
+
+> **v2 note (proposed).** The table above describes the v1 baseline, which is what the reference
+> implementation currently does. **MoMQGE-LP (v2)** replaces the fixed `2 INT8 + 8 ternary` split with
+> a *learned* per-expert precision in `{ternary, int2, int4, int8}`, and replaces the single linear
+> router with an MLP classifier. See
+> [§13](#13-v2-momqge-lp-learnable-precision-heterogeneous-moe-proposed) below. The v1 description is
+> retained in full because it is the **Baseline** against which v2 is measured.
 
 ---
 
@@ -137,7 +145,7 @@ Three reasons, all of them practical:
    well-scaled models — the block is approximately the identity. Training starts from a stable
    point.
 
-### 2.3 Precision of the residual stream in MoMGQE
+### 2.3 Precision of the residual stream in MoMQGE
 
 The manuscript fixes the **aggregation** precision at FP16: gate weights are renormalized in FP16
 and the weighted expert sum is accumulated in "the residual-stream dtype."
@@ -189,7 +197,7 @@ y_i   = gamma_i * x_i / rms
 ```
 
 It is cheaper (one reduction instead of two, no `beta`) and empirically works as well or better for
-Transformer LMs. **MoMGQE uses RMSNorm**, per manuscript §4.1 and §5.2.
+Transformer LMs. **MoMQGE uses RMSNorm**, per manuscript §4.1 and §5.2.
 
 An important interaction with quantization: RMSNorm produces outputs whose per-token RMS is
 approximately 1 (scaled by `gamma`). That makes the *per-token max absolute value* — the quantity
@@ -209,10 +217,10 @@ post-norm (original Transformer):        pre-norm (modern LLM default):
 | Trainability at depth | Needs careful warmup / LR tuning; can diverge | Robust; usually trains with a generic recipe |
 | Output scale | Normalized at every block exit | Residual stream grows with depth; only a final norm cleans it |
 | Expressiveness | Slightly higher in some regimes at equal depth | Slightly lower; deeper stacks compensate |
-| MoMGQE choice | — | **Yes** — §4.1 writes `h1 = h + Attention(RMSNorm(h))` |
+| MoMQGE choice | — | **Yes** — §4.1 writes `h1 = h + Attention(RMSNorm(h))` |
 
 Because pre-norm lets the residual stream grow in magnitude with depth, a **final RMSNorm before the
-LM head is mandatory**. MoMGQE specifies exactly that ("Final RMSNorm followed by an untied FP16 LM
+LM head is mandatory**. MoMQGE specifies exactly that ("Final RMSNorm followed by an untied FP16 LM
 head"). Omitting it would feed unnormalized, growing-magnitude vectors into the output projection
 and distort the logit scale.
 
@@ -280,11 +288,11 @@ variance and keeps softmax in its informative regime. With `d_h = 64` the diviso
 | Activation memory (no flash) | `O(T^2)` for the score matrix | The dominant cost at long context |
 | Activation memory (flash-style) | `O(T)` | Scores never materialized; recomputed in backward |
 
-At MoMGQE's starter `T = 256` the `T^2` term is trivial (65,536 scores per head). It becomes the
+At MoMQGE's starter `T = 256` the `T^2` term is trivial (65,536 scores per head). It becomes the
 bottleneck only when context length grows; see
 [Document 07 §7](07-scaling-and-parallelism.md) for context parallelism.
 
-### 4.4 MoMGQE's attention precision contract
+### 4.4 MoMQGE's attention precision contract
 
 The manuscript is unusually specific here, and the specifics matter:
 
@@ -296,7 +304,7 @@ The manuscript is unusually specific here, and the specifics matter:
 | `softmax` | **FP16/FP32** | Exponentials and normalization need range and precision; FP16 `exp` of a large negative score is fine, but the sum of many small terms is not |
 | Attention output before `W_O` | FP16 | Residual-stream dtype |
 
-This is the pattern that recurs throughout MoMGQE: **quantize the big weight matrices, keep the
+This is the pattern that recurs throughout MoMQGE: **quantize the big weight matrices, keep the
 nonlinear and reduction operations in higher precision.** The same reasoning forbids quantizing the
 router softmax and the gate renormalization.
 
@@ -360,8 +368,8 @@ Key points:
 | **Sliding-window / local attention** | Each token attends only to the last `w` tokens | Linear instead of quadratic cost; needs interleaved global layers |
 | **Flash attention** | Not an architecture change — an IO-aware kernel that tiles the computation so the `[T,T]` score matrix never touches HBM | Same math, large memory and speed win |
 
-MoMGQE's starter configuration specifies plain multi-head attention with `h = 4`. **GQA is a natural
-later optimization** because MoMGQE's whole premise is memory reduction: with `h = 4`, moving to 2
+MoMQGE's starter configuration specifies plain multi-head attention with `h = 4`. **GQA is a natural
+later optimization** because MoMQGE's whole premise is memory reduction: with `h = 4`, moving to 2
 KV heads halves attention KV-cache memory at no parameter cost. It is *not* in the baseline and
 should be treated as an ablation, because changing it changes the memory comparison against
 baselines A and B.
@@ -487,7 +495,7 @@ absolute positions. Consequences:
 - Compatible with KV caching: cached `K` vectors are already rotated, so decode-time queries just
   need rotation by the current position.
 
-### 7.5 MoMGQE status — an open decision
+### 7.5 MoMQGE status — an open decision
 
 **The manuscript does not specify a positional encoding.** This is one of the open decisions listed
 in [README §6](README.md#6-open-decisions-that-must-be-fixed-before-the-first-controlled-run).
@@ -540,7 +548,7 @@ Three projections instead of two. To keep the parameter count comparable to a tw
 `d_ff` is conventionally reduced (a factor of `2/3` of the `4d` value is common). SwiGLU is the
 near-universal choice in current LLMs.
 
-**MoMGQE uses SwiGLU with three projections** and specifies the exact form in §4.2:
+**MoMQGE uses SwiGLU with three projections** and specifies the exact form in §4.2:
 
 ```
 Expert(x) = W_down ( SiLU(W_gate x)  ⊗  (W_up x) )
@@ -561,7 +569,7 @@ implementation — this removes `512 + 512 + 256` parameters per expert and, mor
 removes a per-expert bias tensor whose quantization would need its own precision rule. Disabling
 biases is standard for modern LLMs and simplifies the quantization contract considerably.
 
-### 8.3 The critical MoMGQE constraint: identical topology
+### 8.3 The critical MoMQGE constraint: identical topology
 
 The manuscript states the precise and ternary groups use "**the same topology and nominal hidden
 width so that their precision is the principal controlled difference.**"
@@ -584,13 +592,13 @@ This is the linchpin of the whole experimental design and it has sharp implicati
 - The elementwise product of two `[N, 512]` tensors can have a wide dynamic range: a large gate
   value times a large up value. In FP16 this is normally fine, but it is the reason the intermediate
   is kept in higher precision rather than quantized.
-- **MoMGQE does not quantize the SwiGLU intermediate.** The spec quantizes weights and the *input
+- **MoMQGE does not quantize the SwiGLU intermediate.** The spec quantizes weights and the *input
   activations* to linear layers. The elementwise product feeds `W_down`, and its quantization
   behaviour follows from the per-token INT8 activation rule applied at `W_down`'s input.
 
 ---
 
-## 9. The complete MoMGQE block
+## 9. The complete MoMQGE block
 
 Putting it all together, with shapes for `B` sequences of length `T = 256`, `d = 256`, `h = 4`,
 `d_ff = 512`, `E = 10`, `k = 2`. Let `N = B * T`.
@@ -650,13 +658,17 @@ After `L = 4` such blocks:
 h_final [B,T,256] -> RMSNorm -> LM head (FP16, [256, V], UNTIED) -> logits [B,T,V]
 ```
 
+> **v2 note (proposed).** The block above is the v1 block. The **MoMQGE-LP (v2)** block differs only
+> inside the MoE sublayer — attention, norms, residuals, and the head are unchanged. The revised
+> block-flow diagram is in [§13.3](#133-revised-block-flow-diagram).
+
 ### 9.1 Why the LM head is untied
 
 Weight tying shares the embedding matrix between input lookup and output projection. It saves
 `V * d` parameters — substantial when `V = 16000` and `d = 256` (4.096M parameters, a large fraction
 of a ~20M model).
 
-MoMGQE deliberately **does not tie**, because the two roles have **different precision requirements**:
+MoMQGE deliberately **does not tie**, because the two roles have **different precision requirements**:
 
 - The embedding is INT8 fake-quantized per row (each vocabulary entry gets its own scale).
 - The LM head is FP16.
@@ -666,7 +678,7 @@ A single matrix cannot be both. Tying would force one of:
 (b) keep the embedding in FP16, forfeiting the embedding memory saving.
 
 The design accepts the parameter cost to preserve both precision assignments. This trade-off should
-be **reported explicitly in the parameter and memory accounting** — an untied head means MoMGQE's
+be **reported explicitly in the parameter and memory accounting** — an untied head means MoMQGE's
 non-expert memory is higher than a tied equivalent, which affects the fair-comparison story with
 baselines A and B. All three variants must use the same tying decision.
 
@@ -786,7 +798,7 @@ layers**, while **15.7M of expert parameters must be resident in memory**. That 
 > "an expert that is not selected for the current token still has to be stored or fetched."
 
 The full output head is also active for every token (`V * d = 4.1M`), which at this scale is
-comparable to the entire active layer stack. **At 20–25M total parameters, MoMGQE is not
+comparable to the entire active layer stack. **At 20–25M total parameters, MoMQGE is not
 compute-sparse in any useful sense** — the memory story dominates and the compute savings are
 nominal. This is a legitimate limitation to state plainly: the starter scale validates *mechanics*,
 not efficiency.
@@ -858,7 +870,7 @@ manuscript warns about in §5 and §11.
 
 ### The central tension worth naming
 
-MoMGQE's design pulls in two directions at once:
+MoMQGE's design pulls in two directions at once:
 
 - **Capacity** wants many cheap experts → push everything to ternary, maximize `E`.
 - **Fidelity** wants a few precise experts → reserve INT8 for hard computations.
@@ -873,9 +885,218 @@ and is excluded."
 
 ---
 
-## 13. Checklist
+## 13. v2: MoMQGE-LP learnable-precision heterogeneous MoE (proposed)
 
-Architecture-level invariants to verify in the reference implementation.
+**Status: PROPOSED.** Nothing in this section is implemented. The v1 architecture described in §1–§12
+remains the reference implementation and the **Baseline** for every v2 experiment. Source:
+[`010-update_arch.md`](010-update_arch.md). Nothing here MAY be reported as a result.
+
+The research question v2 is built to answer, verbatim from the proposal:
+
+> Can heterogeneous experts learn their own optimal quantization precision while maintaining language
+> modeling quality under a constrained precision budget?
+
+### 13.1 What changes, and what does not
+
+| Component | v1 (implemented) | v2 MoMQGE-LP (proposed) |
+|---|---|---|
+| Expert topology | SwiGLU, `d_ff = 512`, no bias | **unchanged** |
+| Expert weight representation | Fixed: experts 0–1 INT8, experts 2–9 ternary | Learned per expert from `{ternary, int2, int4, int8}` |
+| Router | Single FP16 linear `d_model -> E` | Independent MLP classifier `d -> 256 -> 128 -> E` |
+| Router output | Logits, then softmax | **unchanged** (logits, then softmax) |
+| Routing | Global top-2 over 10 experts | Global top-K, `K = 2` initially |
+| Precision granularity | Per group, fixed by index | Per expert, learned |
+| Precision selection | Hard-coded (`index < precise_experts`) | Softmax relaxation, then hard selection at Stage 4 |
+| Quantization | QAT + STE | **unchanged** |
+| Master weights | FP32 | **unchanged** |
+| Load balancing | Switch-style auxiliary loss | **unchanged** in form; a z-loss term is added |
+| Attention, norms, residuals, head | — | **unchanged** |
+
+The single most important structural fact: **v2 changes the MoE sublayer only.** Every other section
+of this document (§2–§8, §10.1, §10.3, §10.4, §11) applies to v2 verbatim. This is what makes the
+Baseline-vs-v2 comparison attributable rather than confounded — *provided* the changes are confined
+to the MoE sublayer and the run matrix in [Document 08 §16](08-evaluation.md) holds everything else
+fixed.
+
+### 13.2 Two independent decisions
+
+v2 replaces one decision with two, and they MUST remain independent:
+
+1. **Which experts process this token?** — decided by the **router**, per token, from hidden states.
+2. **At what precision does each expert store its weights?** — decided by the **precision
+   controller**, per expert, from learnable parameters.
+
+The second decision is a property of the **expert at model level, not of the token**. The proposal is
+explicit: an expert does not change precision per token. Confusing these two granularities would
+produce a different architecture and is out of scope.
+
+```
+            hidden states  [B, T, 256]
+                    |
+        +-----------+-----------+
+        |                       |
+   DECISION 1              DECISION 2
+   (per token)              (per expert, model-level)
+        |                       |
+   MLP router             precision controller
+   logits [N, E]          alpha_e [4]  for each e
+        |                       |
+   softmax + top-2        P(b|e) = softmax(alpha_e / tau)
+        |                       |
+   gate weights g [N,2]   b*(e) = argmax_b P(b|e)   (Stage 4 only)
+        |                       |
+        +-----------+-----------+
+                    |
+        heterogeneous expert pool
+        expert 0 @ b*(0), expert 1 @ b*(1), ... expert 9 @ b*(9)
+```
+
+Because the two decisions are independent, the router MAY send a token to a ternary expert or to an
+INT8 expert with no structural preference either way. Whether a *correspondence* emerges (hard
+tokens → high-precision experts) is an empirical question, not an architectural guarantee — the same
+caveat §12 raises for the v1 precise group applies here with more force.
+
+### 13.3 Revised block flow diagram
+
+Differences from the v1 diagram in §9 are marked `<< v2`.
+
+```
+INPUT   x  [B, T, 256]   (FP16 residual stream)
+  |
+  |=== ATTENTION SUBLAYER =========================================
+  |        (identical to v1; see §9)
+  +-- h1 = x + attn_out             FP16 residual add
+  |
+  |=== MoE SUBLAYER =================================================
+  |
+  +-- RMSNorm -----------------------------------------> h1n [B, T, 256]
+  |
+  +-- MLP ROUTER (FP16, never quantized)                 << v2
+  |      z1 = GELU(h1n W1 + b1)        W1 [256, 256] -> [N, 256]
+  |      z2 = GELU(z1  W2 + b2)        W2 [256, 128] -> [N, 128]
+  |      logits = z2 W3 + b3           W3 [128,  10] -> [N,  10]
+  |      p      = softmax(logits)                       -> [N, 10]
+  |      S_t    = top2 indices                          -> [N, 2]
+  |      g      = p[S_t] / sum(p[S_t])   renormalized   -> [N, 2]  (FP16)
+  |
+  +-- PRECISION CONTROLLER (FP32 parameters)             << v2
+  |      alpha_e [4]  per expert, 4 learnable logits
+  |      P(b|e) = softmax(alpha_e / tau)                 -> [E, 4]
+  |      Stages 1-3 (soft):  W_eff,e = sum_b P(b|e) * Q_b(W_e)
+  |      Stage 4    (hard):  W_eff,e = Q_b*(e)(W_e),  b*(e) = argmax_b P(b|e)
+  |
+  +-- DISPATCH  (see Document 05 §8)
+  |      gather tokens per selected expert
+  |
+  +-- EXPERTS  (SwiGLU, d_ff = 512, no bias)            << v2
+  |      master weights W_e : FP32, always
+  |      effective weights  : per the controller above, one of
+  |                           ternary / int2 / int4 / int8 per expert
+  |      BOTH               : per-token symmetric INT8 input activations
+  |      expert_out[e]      : [n_e, 256] for the n_e tokens routed to e
+  |
+  +-- SCATTER + AGGREGATE (FP16)
+  |      y_t = g_t,1 * F_{e1}(h1n_t) + g_t,2 * F_{e2}(h1n_t)
+  |
+  +-- h2 = h1 + y                   FP16 residual add
+  |
+OUTPUT  h2  [B, T, 256]
+```
+
+### 13.4 Parameter count deltas (derivable)
+
+Per [README §7](README.md), every number here is derived rather than asserted.
+
+**MLP router, per layer**, at `d = 256`, `router_hidden = 256`, `hidden2 = 128`, `E = 10`:
+
+```
+W1 [256, 256] = 65,536      b1 = 256
+W2 [256, 128] = 32,768      b2 = 128
+W3 [128,  10] =  1,280      b3 =  10
+--------------------------------------------------
+weights         = 99,584
+biases          =    394
+per layer       = 99,978 parameters
+x 4 layers      = 399,912 parameters
+```
+
+Against the v1 router (`256 * 10 = 2,560` per layer, `10,240` total):
+
+```
+399,912 / 10,240 = 39.05      ->  the router grows ~39x in parameter count
+```
+
+**Serialized bytes (FP16, 2 B per parameter):**
+
+```
+v1 router : 10,240 * 2 B  =  20,480 B = 0.020 MB
+v2 router : 399,912 * 2 B = 799,824 B = 0.800 MB
+delta                       = 779,344 B = 0.779 MB
+```
+
+Read against the v1 serialized total of ~19.9 MB and the v1 cheapest decode-step traffic of
+~10.0 MB ([Document 06 §4.5](06-inference-and-decoding.md)):
+
+```
+779,344 / 19,900,000  = 3.92%   of serialized model size
+779,344 / 10,047,000  = 7.76%   of cheapest per-step weight traffic
+```
+
+**Precision controller.** The proposal's sketch instantiates `LearnablePrecision(num_experts)` once
+at the model level, giving `E * 4 = 10 * 4 = 40` parameters, FP32, `160 B`. Instantiating it per
+layer instead would give `40 * 4 = 160` parameters, `640 B`. The byte cost is negligible either
+way; the **semantics** are not (see §13.6, decision D1).
+
+**Grand total:**
+
+```
+v1 total           : 24,981,760
+router delta       :   +389,672   (399,912 - 10,240)
+controller         :        +40   (per-model reading)
+-----------------------------------------------------
+v2 total           : 25,371,472  ≈ 25.4M     (+1.56% vs v1)
+```
+
+The honest reading: **the router change, not the precision controller, is the parameter event.**
+0.78 MB of extra router is ~39x the v1 router and is paid on every decode step, because the router
+is dense and always active. The precision controller is 40 scalars and costs nothing measurable.
+
+### 13.5 Gradient starvation analysis
+
+Three distinct starvation channels exist in v2, and they MUST be distinguished in telemetry:
+
+| Channel | Mechanism | Observable |
+|---|---|---|
+| **Routing starvation** | Top-2 of 10 means each expert is selected for ~20% of tokens; an expert that falls out of the top-2 gets no forward pass and therefore no gradient | Per-expert assignment share `f_e`; per-expert gradient norm |
+| **Precision starvation** | In hard mode only the argmax branch is evaluated, so the three unselected precision paths receive no gradient at all; `alpha_e` for unselected `b` is frozen in practice | Precision entropy `H_e`; `alpha_e` drift |
+| **Temperature damping** | `P(b|e) = softmax(alpha_e / tau)`; `tau = 2.0` divides the gradient reaching `alpha_e` by `tau` | Gradient norm of `alpha_e` vs. gradient norm of expert weights |
+
+The v1 mitigation (warmup + load-balancing loss) addresses the first channel only. Channels two and
+three are new in v2 and have no v1 precedent; the four-stage schedule in
+[Document 03 §14](03-training-pipeline.md) exists to manage them, and the Stage-4 fine-tune exists
+specifically because channel two is not closed by the soft phase.
+
+### 13.6 Open decisions that MUST be resolved before implementation
+
+These are **blocking**. The proposal does not settle them, and each one changes the numbers or the
+comparison.
+
+| ID | Decision | Why it blocks |
+|---|---|---|
+| **D1** | Is the precision controller per-model (40 params, one assignment shared by expert index across all 4 layers) or per-layer (160 params, each layer learns its own)? | The proposal's sketch is per-model, but the v1 design assigns precision per layer-indexed expert pool. Per-model ties the 4 layers' expert `e` together; per-layer does not. Different architectures, different results. |
+| **D2** | Do `ternary` and `int2` stay distinct choices? | Physically they are **storage-identical**: both pack into 2 bits per weight, so the physical cost vector `[2, 2, 4, 8]` cannot separate them, while the theoretical vector `[1.585, 2, 4, 8]` can. A single-convention report cannot tell whether the learner chose ternary or int2. See [Document 04 §14.3](04-mixed-precision-and-quantization.md). |
+| **D3** | Which scale convention realises the corrected 2-bit range `{-2, -1, 0, +1}`? | The drafted formula `q_max = 2^(b-1) - 1` yields `q_max = 1`, i.e. **3 levels, not 4**. The correction is asymmetric about zero, so a symmetric scale must either waste the `-2` level or clip the positive tail. See [Document 04 §14.3](04-mixed-precision-and-quantization.md). |
+| **D4** | Does v2's 8-bit reuse v1's `[-127, 127]` range? | It MUST. If v2's 8-bit is `[ -128, +127 ]` or otherwise differs from the v1 INT8 operator, the Baseline-vs-E1 comparison is confounded by an operator change rather than by the router. |
+| **D5** | What is `u_e` in `L_budget = (sum_e u_e B_e - B_target)^2`? | The per-slot and pool-inventory readings differ by ~60x in loss magnitude at initialization. See [Document 03 §14.5](03-training-pipeline.md). |
+| **D6** | Does the soft mixture evaluate all four quantized branches, or sample one? | All four is exact but costs ~4x quantization work per expert in Stages 1–3; sampling is cheaper but biased. This dominates Stage-3 training cost. |
+
+---
+
+## 14. Checklist
+
+Architecture-level invariants to verify in the reference implementation. Items marked **[v2]** apply
+to the proposed MoMQGE-LP variant only; the v1 Baseline MUST satisfy the unmarked items and MUST NOT
+be modified to satisfy the **[v2]** ones.
 
 - [ ] Block ordering is pre-norm: `h1 = h + Attn(RMSNorm(h))`, `h2 = h1 + MoE(RMSNorm(h1))`.
 - [ ] `head_dim = d_model / n_heads = 64`, exactly divisible, no padding.
@@ -899,3 +1120,19 @@ Architecture-level invariants to verify in the reference implementation.
       vocabulary size.
 - [ ] Active-per-token parameter count reported separately from resident parameter count.
 - [ ] Scale/metadata parameter counts included in the memory report.
+- [ ] **[v2]** Router is an MLP `d -> 256 -> 128 -> E` with GELU activations, returning **logits**
+      (not probabilities); softmax is applied downstream.
+- [ ] **[v2]** Router parameter count is `99,978` per layer / `399,912` total, and the `0.779 MB`
+      serialized delta against v1 appears in the memory report
+      ([Document 08 §7](08-evaluation.md)).
+- [ ] **[v2]** Precision controller holds exactly `4` learnable logits per expert and nothing else;
+      it contains no network.
+- [ ] **[v2]** Precision is a **model-level property of the expert**, never a function of the token.
+      A per-token precision path is a different architecture and MUST NOT be introduced.
+- [ ] **[v2]** Router and precision controller are structurally independent: neither reads the
+      other's output.
+- [ ] **[v2]** Expert master weights remain FP32 in all four stages.
+- [ ] **[v2]** Attention sublayer, norms, residuals, and the untied FP16 head are byte-identical to
+      the v1 Baseline, verified by diff.
+- [ ] **[v2]** All six decisions D1–D6 in §13.6 are resolved, recorded in the run config, and
+      identical across every run in the matrix.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Export the HuggingFace Cosmopedia ``stories`` corpus into MoMGQE's raw-text layout.
+"""Export the HuggingFace Cosmopedia ``stories`` corpus into MoMQGE's raw-text layout.
 
-The ``momgqe.data.build.build_dataset`` pipeline reads ``*.txt`` files under ``raw_dir`` and
+The ``momqge.data.build.build_dataset`` pipeline reads ``*.txt`` files under ``raw_dir`` and
 splits each file into documents with a regex ``separator``. This script produces that layout
 from ``HuggingFaceTB/cosmopedia`` (config ``stories``), which is a synthetic children's-story
 corpus in the same spirit as TinyStories.
@@ -22,9 +22,9 @@ Usage::
     # ... or two steps:
     python3 scripts/prepare_cosmopedia.py --max-stories 200000
     python3 scripts/train.py --build-data --raw-dir artifacts/raw \\
-        --separator '::MOMGQE_DOC::' --train-tokenizer --variant C --seed 0
+        --separator '::MOMQGE_DOC::' --train-tokenizer --variant C --seed 0
 
-The ``--separator '::MOMGQE_DOC::'`` MUST match what this script writes; it is the whole-story
+The ``--separator '::MOMQGE_DOC::'`` MUST match what this script writes; it is the whole-story
 boundary, not a blank line.
 """
 
@@ -43,7 +43,7 @@ if str(_REPO_ROOT) not in sys.path:
 # Boundary written between stories inside each batch file, and the regex that splits on it.
 # Newlines around the sentinel are stripped by ``discover_documents``, so each story survives
 # as exactly one document.
-_DOC_SEP = "::MOMGQE_DOC::"
+_DOC_SEP = "::MOMQGE_DOC::"
 _SENTINEL = "\n" + _DOC_SEP + "\n"
 
 
@@ -126,7 +126,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     Returns:
         Process exit code.
     """
-    parser = argparse.ArgumentParser(description="Export Cosmopedia stories for MoMGQE training.")
+    parser = argparse.ArgumentParser(description="Export Cosmopedia stories for MoMQGE training.")
     parser.add_argument("--out-dir", default="artifacts/raw", help="Raw .txt output directory.")
     parser.add_argument("--max-stories", type=int, default=200_000, help="Cap stories (0 = all).")
     parser.add_argument("--per-file", type=int, default=5000, help="Stories per output file.")
@@ -156,8 +156,8 @@ def main(argv: Optional[list[str]] = None) -> int:
           f"| est {est_tokens/1e6:.1f}M tokens (4 chars/token heuristic)")
 
     if args.build:
-        from momgqe.config import load_config, resolve_variant
-        from momgqe.data import build_dataset, read_meta
+        from momqge.config import load_config, resolve_variant
+        from momqge.data import build_dataset, read_meta
 
         cfg = resolve_variant(load_config(args.config))
         meta = build_dataset(cfg, raw_dir=args.out_dir, separator=_DOC_SEP,

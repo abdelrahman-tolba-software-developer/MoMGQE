@@ -1,4 +1,4 @@
-"""Checkpoint save/resume and the run manifest for MoMGQE (docs/03 §11).
+"""Checkpoint save/resume and the run manifest for MoMQGE (docs/03 §11).
 
 A checkpoint MUST contain, per docs/03 §11.2:
 
@@ -22,8 +22,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Optional
 
-from momgqe.utils.device import describe_hardware, resolve_device
-from momgqe.utils.logging import get_logger
+from momqge.utils.device import describe_hardware, resolve_device
+from momqge.utils.logging import get_logger
 
 __all__ = ["build_manifest", "load_checkpoint", "save_checkpoint", "write_manifest"]
 
@@ -64,7 +64,7 @@ def save_checkpoint(
     """Write a resumable checkpoint from a live :class:`Trainer`.
 
     Args:
-        trainer: The :class:`momgqe.training.loop.Trainer` (duck-typed on purpose so this module
+        trainer: The :class:`momqge.training.loop.Trainer` (duck-typed on purpose so this module
             does not import the loop, avoiding an import cycle).
         path: Destination ``.pt`` file.
         dataset_hash: Hash of the dataset artifact, recorded for provenance.
@@ -127,7 +127,7 @@ def load_checkpoint(
 
     Args:
         path: The checkpoint ``.pt`` file.
-        trainer: The target :class:`momgqe.training.loop.Trainer` (already built on the run
+        trainer: The target :class:`momqge.training.loop.Trainer` (already built on the run
             device, with a compatible architecture).
         map_location: Device to remap storage onto.
         restore_optimizer: When ``False`` only weights are loaded (fine-tuning a fresh run).

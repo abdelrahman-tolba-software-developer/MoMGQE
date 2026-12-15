@@ -1,4 +1,4 @@
-"""Parameter and bit-budget accounting for MoMGQE.
+"""Parameter and bit-budget accounting for MoMQGE.
 
 Two different questions are answered here and MUST NOT be conflated:
 
@@ -19,7 +19,7 @@ from typing import Literal
 
 from torch import nn
 
-from momgqe.config.schema import RunConfig
+from momqge.config.schema import RunConfig
 
 __all__ = [
     "active_parameters_per_token",

@@ -1,6 +1,6 @@
 # 05 — Mixture of Experts
 
-Conditional computation, routing, and load balancing — and the specific way MoMGQE combines a
+Conditional computation, routing, and load balancing — and the specific way MoMQGE combines a
 **global router** over a **heterogeneous-precision expert pool**. This is the document that carries
 most of the research risk in the design.
 
@@ -18,13 +18,14 @@ most of the research risk in the design.
 4. [Top-k selection and gate renormalization](#4-top-k-selection-and-gate-renormalization)
 5. [Expert capacity and token dropping](#5-expert-capacity-and-token-dropping)
 6. [Load balancing: the auxiliary loss](#6-load-balancing-the-auxiliary-loss)
-7. [Precise-group starvation: the MoMGQE-specific risk](#7-precise-group-starvation-the-momgqe-specific-risk)
+7. [Precise-group starvation: the MoMQGE-specific risk](#7-precise-group-starvation-the-momqge-specific-risk)
 8. [Dispatch: from routing decisions to expert execution](#8-dispatch-from-routing-decisions-to-expert-execution)
 9. [Routing telemetry](#9-routing-telemetry)
-10. [MoMGQE against its precedents](#10-momgqe-against-its-precedents)
+10. [MoMQGE against its precedents](#10-momqge-against-its-precedents)
 11. [Failure modes](#11-failure-modes)
 12. [Ablations and what each would show](#12-ablations-and-what-each-would-show)
-13. [Checklist](#13-checklist)
+13. [v2: MLP router and precision-decoupled routing (proposed)](#13-v2-mlp-router-and-precision-decoupled-routing-proposed)
+14. [Checklist](#14-checklist)
 
 ---
 
@@ -61,9 +62,9 @@ MoE **buys capacity with memory**. An 8x-expert MoE has roughly 8x the FFN param
 model with the same per-token compute. That is a good trade when parameters are cheap and compute is
 expensive — the regime MoE was designed for, at datacenter scale.
 
-**MoMGQE inverts the trade.** It asks: can we get the capacity of many experts *without* the memory
+**MoMQGE inverts the trade.** It asks: can we get the capacity of many experts *without* the memory
 cost, by making most of them extremely cheap to store? Ternary experts are ~5x smaller than INT8 and
-~10x smaller than FP16. So MoMGQE's expert pool costs roughly what a dense FFN pool of similar count
+~10x smaller than FP16. So MoMQGE's expert pool costs roughly what a dense FFN pool of similar count
 would cost in FP16 — but has many more experts.
 
 ```
@@ -75,12 +76,12 @@ INT4    :  196,608 bytes   |########
 ternary :   98,304 bytes   |####      (INT2 packed)
 ```
 
-At `E = 10`, MoMGQE's per-layer expert pool is `2 * 393,216 + 8 * 98,304 = 1.57 MB` — comparable to
+At `E = 10`, MoMQGE's per-layer expert pool is `2 * 393,216 + 8 * 98,304 = 1.57 MB` — comparable to
 **two** FP16 experts, while providing ten.
 
 ### 1.3 What MoE does not solve
 
-- **Total memory.** It increases it, unless experts are made cheap (MoMGQE's move).
+- **Total memory.** It increases it, unless experts are made cheap (MoMQGE's move).
 - **Latency variance.** Different tokens route to different experts, so execution time is
   data-dependent. Batching across experts is the mitigation (§8).
 - **Training instability.** Routers can collapse; experts can starve; the auxiliary loss introduces a
@@ -102,7 +103,7 @@ At `E = 10`, MoMGQE's per-layer expert pool is `2 * 393,216 + 8 * 98,304 = 1.57 
               v                       v
       +---------------+       (broadcast to all experts)
       |    ROUTER     |
-      |  W_r [d, E]   |       <- FP16 in MoMGQE, never quantized
+      |  W_r [d, E]   |       <- FP16 in MoMQGE, never quantized
       +-------+-------+
               |
               |  logits [N, E]
@@ -138,7 +139,7 @@ At `E = 10`, MoMGQE's per-layer expert pool is `2 * 393,216 + 8 * 98,304 = 1.57 
    h2 = h1 + y      (FP16 residual add)
 ```
 
-### 2.2 MoMGQE's instantiation
+### 2.2 MoMQGE's instantiation
 
 | Element | Value | Note |
 |---|---|---|
@@ -155,7 +156,7 @@ At `E = 10`, MoMGQE's per-layer expert pool is `2 * 393,216 + 8 * 98,304 = 1.57 
 
 ### 2.3 The structural novelty
 
-Standard MoE treats all experts as interchangeable. MoMGQE's experts are **not** interchangeable: they
+Standard MoE treats all experts as interchangeable. MoMQGE's experts are **not** interchangeable: they
 differ in representation capacity by roughly 68x in per-weight RMS error
 ([Document 04 §11.3](04-mixed-precision-and-quantization.md#113-ternary-abs-mean)).
 
@@ -171,7 +172,7 @@ emerges — hence RQ2 and H2, and hence §7 below.
 
 ## 3. Router architectures
 
-### 3.1 The linear softmax router (MoMGQE's choice)
+### 3.1 The linear softmax router (MoMQGE's choice)
 
 The simplest and most common:
 
@@ -193,6 +194,13 @@ Properties:
   through the softmax normalization and through the auxiliary balance loss.
 - **Stateless.** No memory of previous tokens' routing. Each token is routed independently.
 
+> **v2 note (proposed).** §3.1 describes the v1 router, which is the **Baseline**. **MoMQGE-LP (v2)**
+> replaces this single linear projection with an independent MLP classifier
+> `d -> 256 -> 128 -> E` that returns logits. Everything downstream — softmax, global top-K, gate
+> renormalization, dispatch, aggregation — is unchanged. See
+> [§13](#13-v2-mlp-router-and-precision-decoupled-routing-proposed). The "router is essentially free"
+> argument above does **not** survive into v2: the MLP router is 39x larger.
+
 ### 3.2 Router variants in the literature
 
 | Router | Mechanism | Trade-off |
@@ -201,10 +209,10 @@ Properties:
 | **Noisy top-k** | Add Gaussian noise to logits before selection: `logits + eps * softplus(h W_noise)` | Encourages exploration early in training, reducing collapse; noise anneals. Adds a parameter matrix |
 | **Hash routing** | Fixed random assignment by token id | Zero parameters, zero learning; used in some efficient designs. Cannot adapt |
 | **MLP router** | Multi-layer router | More expressive routing decisions; more parameters; more prone to overfitting the routing |
-| **Two-stage / hierarchical** | First pick a group, then pick within the group | Guarantees group traffic. **Explicitly reserved for ablation in MoMGQE, not the baseline** (§6 of the manuscript) |
+| **Two-stage / hierarchical** | First pick a group, then pick within the group | Guarantees group traffic. **Explicitly reserved for ablation in MoMQGE, not the baseline** (§6 of the manuscript) |
 | **Expert-choice routing** | Experts choose their top-`n` tokens rather than tokens choosing experts | Perfect load balance by construction; changes the compute per token and complicates causal inference |
 
-MoMGQE uses plain linear softmax with top-2. **Noisy top-k is the most natural first ablation** if
+MoMQGE uses plain linear softmax with top-2. **Noisy top-k is the most natural first ablation** if
 collapse or starvation appears, since it directly addresses the exploration failure without changing
 the architecture.
 
@@ -292,7 +300,7 @@ g[n, j] = topk_p[n, j] / sum_j topk_p[n, j]        for j in {0, 1}
 ```
 
 Now `g` sums to 1 and the MoE output is a proper convex combination of expert outputs, regardless of
-router confidence. **MoMGQE specifies this** (§6: "The selected gate weights are renormalized").
+router confidence. **MoMQGE specifies this** (§6: "The selected gate weights are renormalized").
 
 ### 4.3 Renormalization and gradient flow
 
@@ -314,13 +322,13 @@ the usual control. **Log router logit magnitude** (§9) to detect drift.
 | `k` | Compute per token | Specialization pressure | Gradient sparsity | Notes |
 |---|---|---|---|---|
 | 1 | Lowest | Highest — experts must be decisive | Extreme; only one expert learns per token | Harder to train; stronger collapse risk |
-| **2** | Moderate | Moderate | Moderate | **MoMGQE's choice**; the standard for most LLM MoEs |
+| **2** | Moderate | Moderate | Moderate | **MoMQGE's choice**; the standard for most LLM MoEs |
 | 4+ | Higher | Lower — experts overlap more | Less sparse | Approaches dense behaviour; loses the capacity benefit |
 
 `k = 2` is a reasonable default and matches the broader literature. It is held **constant across all
 variants** per the spec, which is what makes the active-parameter comparison fair.
 
-An important interaction with MoMGQE: with `k = 2` and only 2 precise experts, the *maximum* fraction
+An important interaction with MoMQGE: with `k = 2` and only 2 precise experts, the *maximum* fraction
 of tokens that can use exclusively precise experts is bounded, and the precise group can serve at most
 `2 * N` assignments out of `2 * N` total — i.e. 100% in principle. There is no structural ceiling
 preventing precise-group dominance. That is why **overload** is a risk alongside starvation (§7).
@@ -352,7 +360,7 @@ Three reasons, in increasing order of importance at scale:
    discourages overload.
 3. **Device memory bounds** in expert-parallel deployment.
 
-### 5.3 MoMGQE's choice: no capacity factor
+### 5.3 MoMQGE's choice: no capacity factor
 
 **The manuscript does not specify a capacity factor or token dropping.** The reference implementation
 described in §10 "may loop over experts and gather the tokens assigned to each expert" — a
@@ -415,7 +423,7 @@ Meanwhile:
 This is **rich-get-richer dynamics**, and it destroys the capacity benefit that motivated MoE in the
 first place.
 
-### 6.2 The MoMGQE formulation
+### 6.2 The MoMQGE formulation
 
 From manuscript §6.1:
 
@@ -456,7 +464,7 @@ pressure needed: it targets the winners, not the losers.
 |---|---|---|---|
 | Perfect collapse (expert 0 takes all) | `[1, 0, ..., 0]` | `[1, 0, ..., 0]` | `10 * (1*1) = 10.0` |
 | Perfectly uniform | `[0.1]*10` | `[0.1]*10` | `10 * 10 * (0.1*0.1) = 1.0` |
-| MoMGQE null (uniform, k=2) | `[0.1]*10` | `[0.1]*10` | **1.0** |
+| MoMQGE null (uniform, k=2) | `[0.1]*10` | `[0.1]*10` | **1.0** |
 
 So `L_balance = 1.0` is the **balanced floor** and `10.0` is the **collapsed ceiling**. Per layer. With
 4 layers, the total balance term ranges from 4.0 to 40.0, and at `lambda = 0.01` it contributes
@@ -470,7 +478,7 @@ coefficient is reasonably chosen as a starting point, and the manuscript correct
 ### 6.5 The `E`-scaling confound across variants
 
 This is a real and easily-missed problem, flagged in
-[Document 03 §5.4](03-training-pipeline.md#54-the-total-momgqe-objective).
+[Document 03 §5.4](03-training-pipeline.md#54-the-total-momqge-objective).
 
 `L_balance = E * sum_e frac_e * prob_e`. The leading `E` is what makes the balanced floor equal 1.0
 regardless of expert count:
@@ -515,12 +523,12 @@ Worth knowing for the ablation table:
 
 | Formulation | Formula | Property |
 |---|---|---|
-| **Switch Transformer** (MoMGQE's) | `E * sum frac_e * prob_e` | Differentiable via `prob_e`; targets winners |
+| **Switch Transformer** (MoMQGE's) | `E * sum frac_e * prob_e` | Differentiable via `prob_e`; targets winners |
 | **Coefficient of variation** | `(std(load_e) / mean(load_e))^2` | Scale-free; less standard |
 | **Entropy maximization** | `-H(mean_batch p)` | Pushes the *average* distribution toward uniform; does not directly address realized assignments |
 | **Expert-choice routing** | Experts pick top-`n` tokens | Perfect balance by construction; no auxiliary loss needed; changes compute semantics |
-| **Group-balanced** | Separate balance terms within the precise group and within the ternary group | Guarantees intra-group balance; **reserved for ablation in MoMGQE** |
-| **Two-stage router** | Pick a group, then pick within the group | Guarantees group traffic; **reserved for ablation in MoMGQE** |
+| **Group-balanced** | Separate balance terms within the precise group and within the ternary group | Guarantees intra-group balance; **reserved for ablation in MoMQGE** |
+| **Two-stage router** | Pick a group, then pick within the group | Guarantees group traffic; **reserved for ablation in MoMQGE** |
 
 The manuscript explicitly excludes the last two from the baseline. That exclusion is correct: if the
 architecture *forced* the precise group to receive traffic, then H2 ("the router *learns* to allocate")
@@ -528,7 +536,7 @@ would be trivially true by construction and would test nothing.
 
 ---
 
-## 7. Precise-group starvation: the MoMGQE-specific risk
+## 7. Precise-group starvation: the MoMQGE-specific risk
 
 This section is the heart of the risk analysis. Manuscript §6.1 and §11 both raise it.
 
@@ -589,7 +597,7 @@ mechanism:
 5. frac_precise -> 0; the two INT8 experts are effectively dead parameters
 ```
 
-If this happens, **the MoMGQE architecture degenerates into an 8-expert all-ternary model** — that is,
+If this happens, **the MoMQGE architecture degenerates into an 8-expert all-ternary model** — that is,
 into something very close to baseline A. Variant C would then perform like A while carrying dead INT8
 weights, and the experiment would appear to refute H1 when in fact the mechanism was never engaged.
 
@@ -730,13 +738,13 @@ Run all experts' matmuls in **one kernel** that handles a list of `(A_i, B_i)` p
 | Requirement | Consequence |
 |---|---|
 | Fixed shapes strongly preferred | Motivates a **capacity factor** (§5) |
-| Homogeneous expert dtype strongly preferred | **MoMGQE violates this** — INT8 and ternary experts need different kernels |
+| Homogeneous expert dtype strongly preferred | **MoMQGE violates this** — INT8 and ternary experts need different kernels |
 | Kernel availability | Grouped GEMM exists in most modern MoE libraries; *mixed-precision* grouped GEMM is much rarer |
 
-For MoMGQE, the practical approach is **two grouped GEMMs per layer**: one over the INT8 experts and
+For MoMQGE, the practical approach is **two grouped GEMMs per layer**: one over the INT8 experts and
 one over the ternary experts, each with its own kernel and accumulation dtype, followed by a merged
 scatter. This is exactly the problem MxMoE (manuscript reference [2]) addresses with mixed-precision
-GroupGEMM, and it is the principal systems contribution a production MoMGQE would need to make.
+GroupGEMM, and it is the principal systems contribution a production MoMQGE would need to make.
 
 ### 8.5 Strategy 4: All-to-all for expert parallelism
 
@@ -863,24 +871,24 @@ statistics**. RMSNorm before the experts helps equalize inputs but not outputs.
 
 ---
 
-## 10. MoMGQE against its precedents
+## 10. MoMQGE against its precedents
 
 Positioning from manuscript §2, expanded with the architectural specifics.
 
-| System | Expert precision | Precision assignment | Shared full-precision FFN | Router scope | Key difference from MoMGQE |
+| System | Expert precision | Precision assignment | Shared full-precision FFN | Router scope | Key difference from MoMQGE |
 |---|---|---|---|---|---|
-| **MoTE** [1] | Ternary routed experts | Uniform across routed experts | **Yes** — the pretrained dense FFN is retained as a shared expert | Over routed experts only | MoTE keeps a full-precision shared FFN; MoMGQE deliberately does **not**, putting INT8 inside the routed pool instead |
-| **MxMoE** [2] | Mixed, per-block | **Learned/searched** from quantization sensitivity and activation frequency | No | Standard | MxMoE *derives* the precision assignment; MoMGQE *fixes* it a priori and tests whether the fixed assignment helps |
-| **DynaExq** [3] | Variable at runtime | **Dynamic** — promotes/demotes by expert hotness under a memory budget | No | Standard | Runtime adaptation vs MoMGQE's static, train-time-fixed assignment |
+| **MoTE** [1] | Ternary routed experts | Uniform across routed experts | **Yes** — the pretrained dense FFN is retained as a shared expert | Over routed experts only | MoTE keeps a full-precision shared FFN; MoMQGE deliberately does **not**, putting INT8 inside the routed pool instead |
+| **MxMoE** [2] | Mixed, per-block | **Learned/searched** from quantization sensitivity and activation frequency | No | Standard | MxMoE *derives* the precision assignment; MoMQGE *fixes* it a priori and tests whether the fixed assignment helps |
+| **DynaExq** [3] | Variable at runtime | **Dynamic** — promotes/demotes by expert hotness under a memory budget | No | Standard | Runtime adaptation vs MoMQGE's static, train-time-fixed assignment |
 | **DPA-MoE** [4] | Variable chunks per expert | **Dynamic** — allocated from live routing signals | No | Standard | Same dynamic-vs-static distinction |
-| **ButterflyMoE** [5] | Ternary substrate | Expert-specific transforms derived from a shared ternary base | Shared substrate | Standard | Attacks memory growth by *parameter sharing*; MoMGQE uses independently parameterized experts to isolate the precision effect |
+| **ButterflyMoE** [5] | Ternary substrate | Expert-specific transforms derived from a shared ternary base | Shared substrate | Standard | Attacks memory growth by *parameter sharing*; MoMQGE uses independently parameterized experts to isolate the precision effect |
 | **BitNet b1.58** [6] | Ternary, whole model | Uniform | n/a (dense) | n/a | Native ternary LM at scale; motivates the ternary representation but does not mix precisions |
-| **BitNet Distillation** [7] | Ternary target | Staged conversion from FP | n/a | n/a | A conversion pipeline; relevant if MoMGQE later up-cycles a dense teacher |
-| **MoMGQE** | **INT8 + ternary in one routed pool** | **Static, fixed at construction: 2 precise / 8 ternary** | **No** | **Global over all 10** | The specific untested combination |
+| **BitNet Distillation** [7] | Ternary target | Staged conversion from FP | n/a | n/a | A conversion pipeline; relevant if MoMQGE later up-cycles a dense teacher |
+| **MoMQGE** | **INT8 + ternary in one routed pool** | **Static, fixed at construction: 2 precise / 8 ternary** | **No** | **Global over all 10** | The specific untested combination |
 
 ### 10.1 The genuine novelty claim
 
-MoMGQE does not claim to invent MoE, ternary quantization, or mixed precision. Its claim, correctly
+MoMQGE does not claim to invent MoE, ternary quantization, or mixed precision. Its claim, correctly
 scoped in §1.2 of the manuscript, is about **the interaction**:
 
 > the interaction between a small, statically precise routed expert pool and a larger ternary routed
@@ -889,10 +897,10 @@ scoped in §1.2 of the manuscript, is about **the interaction**:
 Three features distinguish it concretely:
 
 1. **Both precisions are inside the routed inventory.** MoTE's full-precision component is a *shared*
-   expert that every token uses; MoMGQE's INT8 experts are *routed*, so the router must learn to
+   expert that every token uses; MoMQGE's INT8 experts are *routed*, so the router must learn to
    select them. This makes the allocation question empirical rather than architectural.
 2. **The precision assignment is static and a priori.** MxMoE, DynaExq, and DPA-MoE all *derive*
-   precision from measured signals. MoMGQE fixes it and asks whether the fixed choice is good. That is
+   precision from measured signals. MoMQGE fixes it and asks whether the fixed choice is good. That is
    a simpler question with a cleaner experimental answer.
 3. **The router is precision-blind.** Nothing in the routing mechanism knows which experts are
    precise. Specialization must emerge. This is what makes RQ2 a real question rather than a tautology.
@@ -900,10 +908,10 @@ Three features distinguish it concretely:
 ### 10.2 The most important contrast: MoTE's shared expert
 
 MoTE retains the pretrained dense FFN as a shared expert that all tokens use, and adds ternary routed
-experts on top. Functionally, MoTE's shared FFN plays a role similar to MoMGQE's precise group: it is
+experts on top. Functionally, MoTE's shared FFN plays a role similar to MoMQGE's precise group: it is
 the high-fidelity component. The differences:
 
-| | MoTE shared FFN | MoMGQE precise group |
+| | MoTE shared FFN | MoMQGE precise group |
 |---|---|---|
 | Used by every token? | Yes | No — must be selected |
 | Precision | Full (FP16/BF16) | INT8 |
@@ -911,7 +919,7 @@ the high-fidelity component. The differences:
 | Router decision | None | Competes with 8 ternary experts |
 | Memory guarantee | Always resident, always used | Resident; usage learned |
 
-**MoMGQE's design is strictly harder and strictly more interesting**: it does not hand the model a
+**MoMQGE's design is strictly harder and strictly more interesting**: it does not hand the model a
 high-precision fallback, it asks whether the model will learn to route to one. If it works, the result
 is stronger than MoTE's. If it fails, the failure is informative — it says learned allocation to a
 precise reserve does not emerge at this scale, which argues for MoTE-style shared experts instead.
@@ -967,7 +975,258 @@ objection.
 
 ---
 
-## 13. Checklist
+## 13. v2: MLP router and precision-decoupled routing (proposed)
+
+**Status: PROPOSED.** Not implemented. §1–§12 describe the v1 router and load balancing, which remain
+the reference implementation and the **Baseline**. Source:
+[`010-update_arch.md`](010-update_arch.md).
+
+### 13.1 The MLP router
+
+v2 replaces the single linear projection of §3.1 with a two-hidden-layer classifier:
+
+```
+z1     = GELU( h W1 + b1 )        W1 [d, 256]   b1 [256]
+z2     = GELU( z1 W2 + b2 )       W2 [256, 128] b2 [128]
+logits = z2 W3 + b3               W3 [128, E]   b3 [E]
+```
+
+At `d = 256`, `E = 10`:
+
+```
+W1 : 256 * 256 = 65,536      b1 = 256
+W2 : 256 * 128 = 32,768      b2 = 128
+W3 : 128 *  10 =  1,280      b3 =  10
+----------------------------------------------
+weights = 99,584     biases = 394     per layer = 99,978
+x 4 layers                                total    = 399,912
+v1 router: 2,560 per layer, 10,240 total
+399,912 / 10,240 = 39.05
+```
+
+**This invalidates the "router is essentially free" argument in §3.1.** The v1 router is 0.065% of one
+expert; the v2 router is 2.54% of one expert and 1.56% of the whole model. It is also *dense and always
+active*, so it is paid on every token at every layer. The full byte accounting is in
+[§13.7](#137-memory-and-traffic-consequences) and [Document 01 §13.4](01-architecture-overview.md).
+
+The proposal's own guidance is to start small: "I support using an independent MLP Classifier, but it
+doesn't have to be big." The widths `256` and `128` are a starting point, not a derived choice. A
+`d -> 64 -> E` router would be `256*64 + 64 + 64*10 + 10 = 16,394 + 650 = 17,044` parameters — 6.7x
+the v1 router instead of 39x — and is a legitimate, cheaper point on the same curve. **The router
+width MUST be recorded in the run config and held constant across every run in the matrix**; it is a
+free parameter of the architecture, not a detail.
+
+### 13.2 Why the router returns logits, not probabilities
+
+The proposal is explicit: "note that we return `logits` and not Softmax directly, because we need them
+to compute Top-K and the Routing Loss."
+
+This matters for three concrete reasons:
+
+1. **`L_z` needs the pre-softmax logits.** `logsumexp` over probabilities is identically `0`, so the
+   z-loss would be a constant and would train nothing.
+2. **Numerical range.** Computing `softmax` then `log` in FP16 loses precision in the tails; keeping
+   logits lets the loss work in log-space.
+3. **Gauge control.** §4.3 identifies that renormalized gate weights depend only on *relative*
+   probabilities, so logits can drift upward without bound. The z-loss (§13.6) is the control, and it
+   requires raw logits.
+
+### 13.3 Top-K routing logic
+
+```
+probs                  = softmax(logits, dim=-1)          # [N, E]
+top_probs, top_indices = topk(probs, k, dim=-1)           # [N, k]
+top_probs              = top_probs / sum(top_probs).clamp(min=1e-8)
+```
+
+Everything here is **identical to v1** (§4.1–§4.2): global top-K over all `E` experts, never per-group,
+followed by renormalization to a convex combination. The `clamp(min=1e-8)` guard on the denominator
+is new in the proposal's sketch and is worth keeping — with an MLP router, an early-training step can
+produce a near-uniform distribution over a large `E`, and the sum is then far from 1.
+
+`k = 2` remains the starting point, and the proposal is explicit that it is provisional: "Top-2 is
+just a starting point. It must be compared against Top-1 under identical training conditions." §4.4's
+trade-off table applies unchanged, with one addition: **the MLP router has enough capacity that `k = 1`
+is no longer obviously worse.** A linear router with `k = 1` must make a single decisive choice from a
+rank-`d` linear score; an MLP router can shape a decision boundary that a linear one cannot. The
+`k = 1` vs `k = 2` ablation is therefore *more* informative in v2 than in v1, not less.
+
+**Differentiability is unchanged.** Top-K index selection remains a discrete argmax with no gradient;
+gradient reaches the router through the selected gate weights and through the softmax normalization,
+exactly as §3.1 describes. The proposal draws the same conclusion: "Top-K selection itself is not
+differentiable when the indices change, but the selected weights remain differentiable. Therefore we
+will need Warmup or Routing Exploration so that experts are not starved of training at the start."
+This is what Stage 1 of the schedule in [Document 03 §14](03-training-pipeline.md) is for.
+
+### 13.4 Precision granularity is per expert, not per token
+
+This is the single most important structural rule in v2, and the proposal states it as a warning:
+
+> **Important:** this does not mean that each expert changes precision according to the token. The
+> precision here is a property of the expert at the model level.
+
+```
+CORRECT                                   INCORRECT
+-------                                   ---------
+expert e has ONE precision b*(e)          expert e has precision b(e, t)
+for the whole model                       chosen from the current token
+-> 1 quantized tensor per expert          -> re-quantize per token
+-> packable, deployable                   -> not packable, not deployable
+-> E tensors resident                     -> E * N quantizations per step
+```
+
+The incorrect column is a *different architecture*, not a variant of v2. It would require
+re-quantizing master weights per token, which defeats the entire memory premise, and it would make
+"actual model size" unmeasurable. Any implementation in which the effective precision of an expert
+varies within a forward pass MUST be rejected as a bug.
+
+The proposal's own example distribution is labelled "Illustrative softmax probabilities, not trained
+values" — `Expert 0 -> [0.80, 0.10, 0.07, 0.03]`. These MUST NOT be reported as results.
+
+### 13.5 Decoupling: three rules
+
+The research claim of v2 is that routing and precision are **independent** decisions
+([Document 01 §13.2](01-architecture-overview.md)). Three implementation rules enforce it:
+
+1. **The router MUST NOT read the precision controller's state.** No `alpha_e`, no `P(b|e)`, no
+   `b*(e)` may enter the router input, its logits, or its losses.
+2. **The precision controller MUST NOT read the router's output.** No logits, no gate weights, no
+   `frac_e` may enter `P(b|e)`. (`frac_e` may enter `L_budget` as the utilization weight `u_e` — that
+   is a *loss* coupling, not an architectural one, and it is disclosed in
+   [Document 03 §14.5](03-training-pipeline.md).)
+3. **Neither may read the other through the weights.** In particular, no mechanism may be added that
+   makes an expert's learned precision influence its routing score, or vice versa.
+
+Rule 3 is the one that is easy to violate accidentally. A natural-looking addition — for example,
+adding a term to the balance loss that encourages high-precision experts to receive more traffic —
+would silently convert v2 into a coupled architecture and make the research question unanswerable.
+
+### 13.6 Router z-loss
+
+v2 adds a term v1 does not have:
+
+```
+L_z = mean( ( logsumexp(z) )^2 )        over all tokens, z = router logits [N, E]
+```
+
+Three properties that MUST be understood:
+
+**It cannot fix collapse.** Softmax is shift-invariant: adding a constant `c` to every logit leaves
+`p` unchanged but changes `logsumexp(z)` by `c`. So `L_z` is a penalty on the *mean logit level* and
+has **zero effect on the routing distribution**. It is a numerical stabilizer, not a balancing term.
+Collapsing routers are the job of `L_balance` (§6.2), unchanged.
+
+**It pins the gauge freedom of §4.3.** §4.3 notes that router logit magnitudes are unconstrained and
+can drift upward without bound, with weight decay or logit clamping as the usual controls. `L_z` is a
+third, smoother control: it drives `logsumexp(z) -> 0` without clamping, so the softmax Jacobian
+stays well-conditioned and FP16 top-K ties (§3.4) stay rare.
+
+**Its scale at initialization is large.** With all-zero logits:
+
+```
+logsumexp(0, ..., 0) over E = 10  =  ln(10)  =  2.3026
+L_z = 2.3026^2 = 5.302
+```
+
+For comparison, `L_balance` at perfect balance is `1.0` per layer (§6.4). So an unweighted `L_z` would
+be ~5x the balanced floor of a single layer's balance term, and ~1.3x the balanced floor of all four
+layers combined (`4.0`). `lambda_z` MUST be set well below `lambda_balance = 0.01` or the z-loss will
+dominate the objective and simply flatten every logit toward a constant, which is a *degenerate*
+router. **The proposal does not give a value for `lambda_z`; choosing it is a blocking decision.**
+
+**It matters more in v2 than in v1.** The MLP router has 39x the parameters of the linear router and
+a nonlinearity, so logit inflation is a larger risk, and the FP32-logits mitigation of §3.4 now costs
+39x more (`799,824 B` instead of `20,480 B` — still small in absolute terms, but no longer free).
+
+### 13.7 Memory and traffic consequences
+
+Per [README §7](README.md), derived rather than asserted. FP16 router weights, 2 B per parameter:
+
+```
+v1 router, 4 layers : 10,240  * 2 B =  20,480 B = 0.020 MB
+v2 router, 4 layers : 399,912 * 2 B = 799,824 B = 0.800 MB
+delta                              = 779,344 B = 0.779 MB
+```
+
+Against the v1 serialized total of ~19.9 MB and the cheapest v1 decode-step traffic of ~10.0 MB:
+
+```
+779,344 / 19,900,000 = 3.92%    of serialized model size
+779,344 / 10,047,000 = 7.76%    of cheapest per-step weight traffic
+```
+
+The router is **dense**: every token at every layer pays it, unlike the experts, which are 2-of-10
+sparse. So this 0.779 MB is not a capacity cost that can be amortized — it is added to every decode
+step, unconditionally. It MUST appear in the per-step weight-read table in
+[Document 06 §14](06-inference-and-decoding.md) and in the memory report in
+[Document 08 §16.6](08-evaluation.md).
+
+### 13.8 Dispatch across four precisions
+
+v1 needs two kernels (§12.4 of [Document 04](04-mixed-precision-and-quantization.md)): INT8 and
+ternary. v2 needs up to **four**: `ternary`, `int2`, `int4`, `int8`.
+
+Two consequences the proposal does not state:
+
+- **`ternary` and `int2` share a container width but MUST NOT share a kernel.** Both pack into 2 bits
+  per weight, so a naive implementation will treat them as the same format. They are not: ternary has
+  3 symbols with an **abs-mean per-tensor** scale, `int2` has 4 symbols with an **abs-max-derived
+  per-output-channel** scale ([Document 04 §14.3](04-mixed-precision-and-quantization.md)). A single
+  kernel handling both would have to branch on the scale convention, which is exactly the per-element
+  branching that makes packed kernels slow.
+- **Grouped-GEMM fragmentation worsens.** With `k = 2` and `E = 10`, each expert sees ~20% of tokens
+  (§12.4). Splitting those 10 experts across up to 4 precision buckets gives up to 4 grouped GEMMs,
+  each smaller than either of v1's two. Launch overhead dominates harder, not less. This is an
+  argument for the router width staying small and for `E` not growing, and it should be stated as a
+  known cost rather than discovered later.
+
+### 13.9 Telemetry additions
+
+v1's §9 telemetry list is unchanged and MUST still be collected. v2 adds:
+
+| Metric | Definition | What it diagnoses |
+|---|---|---|
+| `precision_dist[e]` | `P(b\|e)` for each expert `e`, all 4 entries | What the learner is choosing |
+| `precision_entropy[e]` | `H_e = -sum_b P(b\|e) log P(b\|e)` | How *decided* the choice is; max `ln 4 = 1.386` |
+| `alpha_drift[e]` | `\|\|alpha_e(t) - alpha_e(0)\|\|` | Whether the controller is still moving |
+| `budget_value` | `sum_e u_e B_e` | The quantity `L_budget` penalizes |
+| `L_z` | the z-loss value | Logit inflation |
+| `L_balance` at step 0 | — | See below |
+
+Two of these deserve comment.
+
+**`precision_entropy` is not `router_entropy`.** Router entropy is over `E = 10` experts and has a
+maximum of `ln 10 = 2.303`; precision entropy is over 4 choices and has a maximum of `ln 4 = 1.386`.
+They are different quantities over different axes and MUST NOT be plotted on the same axis or compared
+numerically. A low precision entropy means "the controller has decided"; it does **not** mean "the
+controller is confident in a good choice" — precision collapse (every expert choosing INT8) also
+produces low entropy.
+
+**`L_balance` at step 0 differs between Baseline and E1.** At uniform routing, `L_balance = 1.0` per
+layer (§6.4). A linear router at standard initialization is close to uniform; an MLP router with two
+GELU layers is not, so its step-0 `L_balance` will exceed `1.0`. This is a *diagnostic*, not a
+failure — but it means the two runs do not start from comparable balance losses, and the difference
+MUST be logged rather than attributed to the architecture after the fact.
+
+### 13.10 Failure modes specific to v2
+
+| Failure | Mechanism | Detection | Mitigation |
+|---|---|---|---|
+| **Router overfitting** | 99,978 parameters routing a 25M model trained on 200K Stories; the MLP can memorize token→expert mappings instead of learning content-based routing | Train-vs-val routing agreement; `frac_e` distribution differing sharply between train and val | Smaller router width (§13.1); noisy top-k (§3.2); hold the width constant across runs |
+| **Precision collapse** | Every expert selects INT8 because it is the most accurate | `precision_dist` concentrated on `int8`; `budget_value` far above `B_target` | `L_budget` weight; temperature schedule; hard cap as ablation |
+| **Expert collapse** | Router sends everything to one expert | `frac_e`, `L_balance` near ceiling `10.0` | `L_balance`, unchanged from v1 |
+| **Gradient starvation** | Experts receive no gradient because they are never in the top-2 | Per-expert gradient norm; distinguish "unselected this batch" from "never selected" (v1 §9 rule) | Stage 1 warmup without relying on top-K alone |
+| **Precision starvation** | In hard mode, only the argmax branch is evaluated, so the other three `alpha_e` entries freeze | `alpha_drift[e]` flat for unselected `b` | Stage-4 fine-tune; do not read `alpha_e` after hardening as if it were still learning |
+| **Soft-to-hard gap** | Good soft-mixture results vanish after hard selection | `gap = L_val(hard) - L_val(soft)` | Stage-4 fine-tune; report `recovery` |
+| **Coupling violation** | An implementation lets routing and precision influence each other | Code review against the three rules in §13.5 | Reject the run |
+| **z-loss domination** | `lambda_z` too large flattens every logit toward a constant, producing a degenerate uniform router | `L_z` value; router entropy pinned at `ln 10`; `L_balance` stuck at `1.0` | Set `lambda_z` well below `lambda_balance`; anneal |
+
+---
+
+## 14. Checklist
+
+Items marked **[v2]** apply to the proposed MoMQGE-LP variant only. The v1 Baseline MUST satisfy the
+unmarked items and MUST NOT be modified to satisfy the **[v2]** ones.
 
 **Structure**
 
@@ -1026,3 +1285,35 @@ objection.
       `> 45%` sustained).
 - [ ] A negative H1 result is not reported until the routing trace confirms the mechanism was engaged.
 - [ ] H1 and H2 evaluated as **separate** claims, per manuscript §8.3.
+
+**v2 router and precision decoupling [v2]**
+
+- [ ] **[v2]** Router is an MLP `d -> 256 -> 128 -> E` with GELU, returning **logits**; softmax is
+      applied downstream, never inside the router module.
+- [ ] **[v2]** Router width recorded in the run config and **identical across every run** in the
+      matrix.
+- [ ] **[v2]** Router parameter count `99,978` per layer / `399,912` total, and the `0.779 MB`
+      serialized delta reported.
+- [ ] **[v2]** Router input is still `RMSNorm(h1)`; unchanged from v1 §3.3.
+- [ ] **[v2]** Router weight is **not** quantized, unchanged from v1.
+- [ ] **[v2]** Global top-K over all `E` experts; renormalization unchanged; `clamp(min=1e-8)` on the
+      denominator.
+- [ ] **[v2]** `k = 2` recorded as provisional; a `k = 1` comparison run under identical conditions.
+- [ ] **[v2]** **Precision is per expert, model-level.** An implementation in which an expert's
+      effective precision varies within a forward pass is a bug and MUST be rejected.
+- [ ] **[v2]** The three decoupling rules of §13.5 verified by code review: router does not read
+      `alpha_e`/`P(b|e)`/`b*(e)`; controller does not read logits/gates/`frac_e`.
+- [ ] **[v2]** No balancing term encourages high-precision experts to receive more traffic.
+- [ ] **[v2]** `lambda_z` chosen, recorded, and set **below** `lambda_balance = 0.01`; `L_z` at
+      zero-logit reference (`ln 10` squared `≈ 5.302`) logged for scale.
+- [ ] **[v2]** It is documented that `L_z` has **zero effect on the routing distribution**
+      (softmax shift-invariance) and cannot fix collapse.
+- [ ] **[v2]** Step-0 `L_balance` logged for both Baseline and E1, since the MLP router does not
+      start near-uniform.
+- [ ] **[v2]** `precision_dist[e]`, `precision_entropy[e]`, `alpha_drift[e]`, and `budget_value`
+      logged per step.
+- [ ] **[v2]** Precision entropy and router entropy reported on **separate axes**, never compared
+      numerically (`ln 4 = 1.386` vs `ln 10 = 2.303`).
+- [ ] **[v2]** Dispatch supports up to four precision buckets; `ternary` and `int2` do **not** share
+      a kernel despite sharing a 2-bit container width.
+- [ ] **[v2]** The illustrative distributions in the proposal are **not** reported as results.

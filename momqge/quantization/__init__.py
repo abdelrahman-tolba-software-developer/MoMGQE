@@ -1,4 +1,4 @@
-"""Quantization-aware training (QAT) primitives for MoMGQE.
+"""Quantization-aware training (QAT) primitives for MoMQGE.
 
 This package holds the fake quantizers, the quantized layers built on them, the invariants that MUST
 be asserted inside the training loop, and the quantization telemetry of ``docs/04`` §8 and

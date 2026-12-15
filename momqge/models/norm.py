@@ -1,7 +1,7 @@
-"""Root-mean-square layer normalization for MoMGQE (docs/01 §9, §11.3).
+"""Root-mean-square layer normalization for MoMQGE (docs/01 §9, §11.3).
 
 RMSNorm drops the mean-centering and the bias of LayerNorm and keeps only the rescaling by
-the root-mean-square. For MoMGQE this matters because every parameter needs an explicit
+the root-mean-square. For MoMQGE this matters because every parameter needs an explicit
 precision rule (docs/01 §8.2): the gain is a single 1-D vector, so it lands in the
 no-weight-decay optimizer group, and there is no bias to special-case.
 

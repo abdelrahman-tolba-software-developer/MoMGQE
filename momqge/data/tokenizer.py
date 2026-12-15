@@ -1,4 +1,4 @@
-"""Tokenizers for MoMGQE (docs/02 §13).
+"""Tokenizers for MoMQGE (docs/02 §13).
 
 Two interchangeable backends implement the same :class:`Tokenizer` contract:
 
@@ -54,7 +54,7 @@ from typing import (
     runtime_checkable,
 )
 
-from momgqe.utils.logging import get_logger
+from momqge.utils.logging import get_logger
 
 __all__ = [
     "BOS_TOKEN",
@@ -87,7 +87,7 @@ _DIGIT_SET = frozenset(DIGIT_CHARS)
 #
 # SentencePiece uses a *different* layout (pad=0, bos=1, eos=2, digit symbols, then the
 # ``<0xNN>`` byte pieces), so T8's "ids 0..255" clause MUST NOT be assumed for that backend:
-# the byte ids are discovered from the artifact instead. See momgqe.data.preflight.
+# the byte ids are discovered from the artifact instead. See momqge.data.preflight.
 # ------------------------------------------------------------------------------------------
 BYTE_VOCAB_SIZE = 256
 _PAD_ID = BYTE_VOCAB_SIZE
@@ -95,7 +95,7 @@ _BOS_ID = BYTE_VOCAB_SIZE + 1
 _EOS_ID = BYTE_VOCAB_SIZE + 2
 _FIRST_DIGIT_ID = BYTE_VOCAB_SIZE + 3
 _FIRST_MERGE_ID = _FIRST_DIGIT_ID + len(DIGIT_CHARS)
-_FALLBACK_FORMAT = "momgqe.byte_bpe"
+_FALLBACK_FORMAT = "momqge.byte_bpe"
 _FALLBACK_VERSION = 1
 
 # Pre-tokenization. Every character of the input MUST be consumed by exactly one

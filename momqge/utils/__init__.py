@@ -1,9 +1,9 @@
-"""Shared utilities for MoMGQE.
+"""Shared utilities for MoMQGE.
 
-Submodules are re-exported lazily (PEP 562) so that ``import momgqe.utils`` stays cheap
+Submodules are re-exported lazily (PEP 562) so that ``import momqge.utils`` stays cheap
 and does not pull in :mod:`torch` until a torch-dependent helper is actually used. This
-also keeps ``momgqe.config`` importable from ``momgqe.utils.params`` without an import
-cycle: :mod:`momgqe.config.schema` imports the logger from this package.
+also keeps ``momqge.config`` importable from ``momqge.utils.params`` without an import
+cycle: :mod:`momqge.config.schema` imports the logger from this package.
 """
 
 from __future__ import annotations
@@ -30,21 +30,21 @@ __all__ = [
 ]
 
 _EXPORTS: dict[str, str] = {
-    "JsonlMetricWriter": "momgqe.utils.logging",
-    "get_logger": "momgqe.utils.logging",
-    "setup_logging": "momgqe.utils.logging",
-    "make_generator": "momgqe.utils.seeding",
-    "sampler_seed": "momgqe.utils.seeding",
-    "seed_everything": "momgqe.utils.seeding",
-    "autocast_context": "momgqe.utils.device",
-    "describe_hardware": "momgqe.utils.device",
-    "peak_memory_bytes": "momgqe.utils.device",
-    "reset_peak_memory": "momgqe.utils.device",
-    "resolve_device": "momgqe.utils.device",
-    "active_parameters_per_token": "momgqe.utils.params",
-    "bit_budget": "momgqe.utils.params",
-    "count_parameters": "momgqe.utils.params",
-    "parameter_breakdown": "momgqe.utils.params",
+    "JsonlMetricWriter": "momqge.utils.logging",
+    "get_logger": "momqge.utils.logging",
+    "setup_logging": "momqge.utils.logging",
+    "make_generator": "momqge.utils.seeding",
+    "sampler_seed": "momqge.utils.seeding",
+    "seed_everything": "momqge.utils.seeding",
+    "autocast_context": "momqge.utils.device",
+    "describe_hardware": "momqge.utils.device",
+    "peak_memory_bytes": "momqge.utils.device",
+    "reset_peak_memory": "momqge.utils.device",
+    "resolve_device": "momqge.utils.device",
+    "active_parameters_per_token": "momqge.utils.params",
+    "bit_budget": "momqge.utils.params",
+    "count_parameters": "momqge.utils.params",
+    "parameter_breakdown": "momqge.utils.params",
 }
 
 

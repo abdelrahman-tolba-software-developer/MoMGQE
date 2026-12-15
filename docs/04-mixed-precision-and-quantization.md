@@ -1,6 +1,6 @@
 # 04 — Mixed Precision & Quantization
 
-The numerical core of MoMGQE. Floating-point formats and their trade-offs, dynamic loss scaling,
+The numerical core of MoMQGE. Floating-point formats and their trade-offs, dynamic loss scaling,
 autocast policy, the fundamentals of quantization, fake quantization with a straight-through
 estimator, the exact ternary and INT8 operators the spec defines, and the bit-accounting discipline
 that the whole experimental comparison rests on.
@@ -20,19 +20,20 @@ loop; [08 §7](08-evaluation.md) for the memory-reporting protocol.
 5. [Autocast policy](#5-autocast-policy)
 6. [Quantization fundamentals](#6-quantization-fundamentals)
 7. [Fake quantization and the straight-through estimator](#7-fake-quantization-and-the-straight-through-estimator)
-8. [The MoMGQE quantizers](#8-the-momgqe-quantizers)
+8. [The MoMQGE quantizers](#8-the-momqge-quantizers)
 9. [Bit accounting: the discipline](#9-bit-accounting-the-discipline)
 10. [Precision allocation rationale](#10-precision-allocation-rationale)
 11. [Quantization error analysis](#11-quantization-error-analysis)
 12. [From fake quantization to real deployment](#12-from-fake-quantization-to-real-deployment)
 13. [Failure modes](#13-failure-modes)
-14. [Checklist](#14-checklist)
+14. [v2: The unified quantization engine (proposed)](#14-v2-the-unified-quantization-engine-proposed)
+15. [Checklist](#15-checklist)
 
 ---
 
 ## 1. Two different ideas that get conflated
 
-"Mixed precision" means two unrelated things, and MoMGQE uses **both**. Keeping them distinct is
+"Mixed precision" means two unrelated things, and MoMQGE uses **both**. Keeping them distinct is
 essential to reading the spec.
 
 ### 1.1 Mixed-precision *training* (numerical hygiene)
@@ -50,7 +51,7 @@ result:     same model, faster training
 This is what §7.1 of the manuscript refers to with "FP16 or BF16 autocast is used for the
 higher-precision portions of the model."
 
-### 1.2 Mixed-precision *representation* (the MoMGQE contribution)
+### 1.2 Mixed-precision *representation* (the MoMQGE contribution)
 
 Assigning **different weight precisions to different components permanently**, as an architectural
 property. The goal is a better quality-per-byte allocation.
@@ -64,7 +65,7 @@ result:     a different model, with a different memory profile
 This is the precision map from [Document 00 §3](README.md): INT8 embedding and attention, FP16
 router/aggregation/head, INT8 + ternary experts.
 
-### 1.3 How they interact in MoMGQE
+### 1.3 How they interact in MoMQGE
 
 ```
                       latent FP32 master weights  <-- optimizer lives here
@@ -87,7 +88,7 @@ router/aggregation/head, INT8 + ternary experts.
 Both mechanisms operate on the same forward pass. The fake quantizers define *which values* are used;
 autocast defines *in what floating-point format* the surrounding arithmetic runs. A tensor can be
 both fake-quantized to INT8 **and** represented in FP16 after dequantization — that is exactly what
-happens in MoMGQE's INT8 experts.
+happens in MoMQGE's INT8 experts.
 
 ---
 
@@ -137,7 +138,7 @@ BF16:  S EEEEEEEE MMMMMMM        range ±3.4e38, ~2.4 decimal digits
 | Hardware support | Universal | Ampere+ (2020+), most modern accelerators |
 | Typical use | Inference, older training stacks | Modern LLM training |
 
-**MoMGQE specifies FP16** for the router, aggregation, and LM head. Consequences:
+**MoMQGE specifies FP16** for the router, aggregation, and LM head. Consequences:
 
 1. **Loss scaling is required** for FP16 training (§4). The manuscript does not mention it explicitly,
    but it is implied by choosing FP16 autocast with FP32 master weights.
@@ -148,7 +149,7 @@ BF16:  S EEEEEEEE MMMMMMM        range ±3.4e38, ~2.4 decimal digits
 3. BF16 would be the safer choice for the residual stream at scale. Switching is an architectural
    deviation that must be applied to all variants identically.
 
-A note on FP16's *higher* precision being an advantage for MoMGQE specifically: the router produces a
+A note on FP16's *higher* precision being an advantage for MoMQGE specifically: the router produces a
 softmax over 10 experts and the gate weights are renormalized. These are small-magnitude,
 precision-sensitive quantities where FP16's extra 3 mantissa bits are genuinely useful and BF16's
 wider range is not needed. **FP16 is a defensible choice for the routing path.**
@@ -164,7 +165,7 @@ FP8 training requires **per-tensor scaling factors** updated dynamically, becaus
 too narrow to hold raw activations. It is roughly a 2x memory saving over FP16 with meaningful
 quality risk, and it is emerging but not yet standard for from-scratch training.
 
-**MoMGQE does not use FP8.** It is worth naming because:
+**MoMQGE does not use FP8.** It is worth naming because:
 (a) reviewers may ask why not;
 (b) the ternary and INT8 choices occupy a similar memory tier by different means;
 (c) FP8 could be an ablation for the precise group (the manuscript's ablation table lists
@@ -174,16 +175,22 @@ quality risk, and it is emerging but not yet standard for from-scratch training.
 
 | Format | Values | Notes |
 |---|---|---|
-| INT8 (signed) | −128 … 127 | MoMGQE weights use the symmetric range **−127 … 127** (255 levels); activations use −128 … 127 (256 levels) |
+| INT8 (signed) | −128 … 127 | MoMQGE weights use the symmetric range **−127 … 127** (255 levels); activations use −128 … 127 (256 levels) |
 | INT4 | −8 … 7 | The all-4-bit baseline (variant B) |
 | INT2 | −2 … 1 | Physical packing container for ternary symbols |
 | Ternary | {−1, 0, +1} | 3 levels; not a standard integer format — requires packing |
 
-The asymmetry in MoMGQE's INT8 choice is deliberate and worth stating: weights use `[-127, 127]` so
+The asymmetry in MoMQGE's INT8 choice is deliberate and worth stating: weights use `[-127, 127]` so
 that the quantization is **symmetric about zero** with an equal number of positive and negative
 levels. Using `[-128, 127]` for weights would give one extra negative level and break symmetry,
 which complicates the per-channel scale arithmetic. Activations use `[-128, 127]` because the spec
 writes it that way; the practical difference is one level out of 256.
+
+> **v2 note (proposed).** The `INT2 | −2 … 1` row above is, in v1, only a *packing container* for
+> ternary symbols — there is no v1 2-bit weight quantizer. In **MoMQGE-LP (v2)**, `int2` becomes a
+> real weight quantizer in its own right, alongside `int4` and `int8`. Note that its range `−2 … 1`
+> is exactly the *corrected* 2-bit range derived in [§14.3](#143-the-2-bit-correction), and that it
+> is **not** symmetric about zero. See [§14](#14-v2-the-unified-quantization-engine-proposed).
 
 ---
 
@@ -226,7 +233,7 @@ example:  W = 1.0 (fp16),  update = 1e-5
 
 Per parameter, in bytes:
 
-| Item | FP32 training | Mixed precision | MoMGQE QAT |
+| Item | FP32 training | Mixed precision | MoMQGE QAT |
 |---|---|---|---|
 | Master weight | 4 | 4 | 4 |
 | Forward copy | — | 2 | — (fake-quant derived) |
@@ -238,7 +245,7 @@ Per parameter, in bytes:
 
 Mixed precision does **not** reduce state memory versus FP32 training — the FP32 master weights and
 optimizer states dominate. What it reduces is **activation memory** and **matmul time**. This is a
-frequently misunderstood point and matters when reasoning about MoMGQE's memory claims:
+frequently misunderstood point and matters when reasoning about MoMQGE's memory claims:
 
 > **The QAT reference implementation saves no memory relative to FP16 training.** The latent FP32
 > weights are resident, and quantized values are recomputed each forward pass. Memory savings exist
@@ -302,7 +309,7 @@ Behaviour: `S` finds the largest value that does not cause overflow, oscillating
 Skipped steps are **wasted compute**, so a well-tuned scale should skip rarely (a handful of times
 early in training, then almost never).
 
-### 4.3 Loss scaling and MoMGQE's fake quantization
+### 4.3 Loss scaling and MoMQGE's fake quantization
 
 A subtle interaction worth flagging. The fake-quant forward path computes scales from the *current*
 weights and activations:
@@ -325,7 +332,7 @@ backward pass). The gradient is computed in FP16, so it can underflow before it 
 FP32 optimizer.
 
 With **BF16** autocast, loss scaling is generally unnecessary because BF16's exponent range matches
-FP32. This is one of BF16's practical advantages — but MoMGQE specifies FP16, so loss scaling is
+FP32. This is one of BF16's practical advantages — but MoMQGE specifies FP16, so loss scaling is
 part of the reference implementation.
 
 ---
@@ -349,7 +356,7 @@ FP32-storage ops:
     master weights, optimizer states
 ```
 
-### 5.2 MoMGQE's explicit precision map
+### 5.2 MoMQGE's explicit precision map
 
 The manuscript is more prescriptive than a generic autocast policy, and its choices are all defensible.
 Consolidated:
@@ -391,7 +398,7 @@ The large matrices are where the bytes are: `4*d*d` attention weights and `3*d*d
 dominate. The sensitive operations are all cheap — a router is 2,560 parameters, a softmax is
 elementwise — so quantizing them buys nothing and risks everything.
 
-This principle is the real content of "mixed precision" in MoMGQE. It is not merely "use INT8 for
+This principle is the real content of "mixed precision" in MoMQGE. It is not merely "use INT8 for
 some experts"; it is a **component-role-based allocation** where memory motive and numerical
 sensitivity are weighed jointly.
 
@@ -420,9 +427,9 @@ dequantize:   x_hat = s * (q - z)
 | Cost | One scale per group | Scale + zero point per group |
 | Arithmetic | Simpler: no `z` correction term in the matmul expansion | Requires an extra bias term |
 | Best for | **Weights** — approximately zero-mean and symmetric | **Activations** — often shifted, e.g. post-ReLU which is one-sided |
-| MoMGQE choice | **Symmetric everywhere** | — |
+| MoMQGE choice | **Symmetric everywhere** | — |
 
-MoMGQE uses symmetric quantization for both weights and activations. For activations this is a
+MoMQGE uses symmetric quantization for both weights and activations. For activations this is a
 simplification: post-SiLU values are not symmetric about zero (SiLU has a small negative lobe and a
 large positive tail). A symmetric per-token quantizer wastes roughly half its levels on the negative
 side. This is an accepted trade for uniformity and simpler kernels — and since the **same** activation
@@ -437,7 +444,7 @@ more scale storage and more complex kernels.
 weight tensor W [out_features, in_features]
 
 per-tensor:        one scale for all of W                       1 scalar
-per-output-channel: one scale per row of W                       out_features scalars   <-- MoMGQE weights
+per-output-channel: one scale per row of W                       out_features scalars   <-- MoMQGE weights
 per-input-channel:  one scale per column                         in_features scalars
 per-group:          one scale per contiguous block of g elements  numel/g scalars
 ```
@@ -446,7 +453,7 @@ per-group:          one scale per contiguous block of g elements  numel/g scalar
 activation tensor X [N, features]      (N = tokens in the batch)
 
 per-tensor:   one scale for all of X                           1 scalar
-per-token:    one scale per row (per token)                    N scalars    <-- MoMGQE activations
+per-token:    one scale per row (per token)                    N scalars    <-- MoMQGE activations
 per-group:    one scale per block of g features per token      N*features/g
 ```
 
@@ -462,7 +469,7 @@ across training steps. A static calibration set (as used in post-training quanti
 this. Computing the scale dynamically per token, per forward pass, does — at the cost of one reduction
 per token, which is negligible compared to the matmul.
 
-This is also why MoMGQE is **QAT rather than PTQ**: there is no calibration set and no static
+This is also why MoMQGE is **QAT rather than PTQ**: there is no calibration set and no static
 activation scale. Every scale is derived on the fly.
 
 ### 6.4 Rounding
@@ -481,13 +488,13 @@ Two ways to choose `s`:
 | **Min-max** | `s = max\|x\| / qmax` | Zero clipping error; large quantization error if outliers stretch the range |
 | **MSE-optimal / percentile** | Search for the `s` minimizing squared error | Clips outliers; lower total error for heavy-tailed distributions |
 
-MoMGQE uses min-max everywhere (`s_j = max|W_j| / 127`, `s_x = max|x| / 127`). Simple, deterministic,
+MoMQGE uses min-max everywhere (`s_j = max|W_j| / 127`, `s_x = max|x| / 127`). Simple, deterministic,
 no search. The risk is **outlier sensitivity**: one extreme value in a channel inflates that channel's
 scale and degrades resolution for all 255 other levels.
 
 This is a real concern for LLM activations, which are known to have systematic outlier channels.
 Mitigations exist (SmoothQuant-style scaling migration, outlier channel isolation) but are **not** in
-the MoMGQE baseline. Worth naming as a limitation and as a candidate ablation, especially since
+the MoMQGE baseline. Worth naming as a limitation and as a candidate ablation, especially since
 RMSNorm before the projections already suppresses much of the per-token magnitude variation.
 
 ---
@@ -583,7 +590,7 @@ Practical consequences:
    dL/dW = dL/dW_hat  *  1[ |W| <= threshold ]
    ```
 
-   This prevents useless updates to weights that are clipped anyway. MoMGQE's spec does **not** use it
+   This prevents useless updates to weights that are clipped anyway. MoMQGE's spec does **not** use it
    (the STE expression given is the plain form). Adding it is a deviation; it may help ternary
    training and is a reasonable ablation.
 
@@ -596,7 +603,7 @@ T1  every latent weight has a non-None, not-all-zero gradient after backward()
 T2  for an isolated quantized linear layer, grad(latent W) == grad(W_hat) within the clip region
 ```
 
-A third test worth adding for MoMGQE specifically:
+A third test worth adding for MoMQGE specifically:
 
 ```
 T3  forward-output equality: the fake-quant layer's output equals the output of a layer whose
@@ -609,7 +616,7 @@ produces suspiciously good results and is easy to miss.
 
 ---
 
-## 8. The MoMGQE quantizers
+## 8. The MoMQGE quantizers
 
 Exact operators, as specified in manuscript §5.1 and §5.2.
 
@@ -777,7 +784,7 @@ symbol distribution is known. Three reasons the 1.585 figure is aspirational:
 The manuscript handles this correctly by treating 1.585 as an "information-rate description" that
 "must not be presented as the measured byte cost."
 
-### 9.3 Computing the three budgets for MoMGQE
+### 9.3 Computing the three budgets for MoMQGE
 
 Per-layer expert inventory, normalized per weight element.
 
@@ -805,7 +812,7 @@ Per-layer expert inventory, normalized per weight element.
 |---|---|---|
 | A: all-ternary | `28.68 / 1.585 ≈ 18.09` → **≈18 experts** | `32 / 2 = 16` → **16 experts** |
 | B: all-4-bit | `28.68 / 4 = 7.17` → **≈7 experts** | `32 / 4 = 8` → **8 experts** |
-| C: MoMGQE | 2 INT8 + 8 ternary | 2 INT8 + 8 ternary |
+| C: MoMQGE | 2 INT8 + 8 ternary | 2 INT8 + 8 ternary |
 
 The manuscript is careful to call these "rounded comparison points, not exact equality," and to say
 that where integer expert counts prevent exact matching, **the residual budget difference must be
@@ -818,14 +825,14 @@ memory than both baselines under theoretical accounting. Under physical accounti
 8 four-bit experts, all three are at exactly 32 units.
 
 **Recommendation:** run the primary comparison under **physical INT2 accounting** (16 ternary /
-8 four-bit / MoMGQE), where the budgets match exactly, and report theoretical accounting as a
+8 four-bit / MoMQGE), where the budgets match exactly, and report theoretical accounting as a
 secondary sensitivity check. This removes a legitimate reviewer objection.
 
 ### 9.4 What else occupies bytes
 
 The complete serialized-memory report must include:
 
-| Item | MoMGQE size (starter, `V = 16k`, INT2 packing) |
+| Item | MoMQGE size (starter, `V = 16k`, INT2 packing) |
 |---|---|
 | Embedding INT8 values | `16000 * 256 * 1 = 4.096 MB` |
 | Embedding per-row scales (FP32) | `16000 * 4 = 64 KB` |
@@ -1015,7 +1022,7 @@ Compare INT8 at **0.8%**. The ratio is roughly **68x**.
 Ternary is not a slightly-worse INT8. It is a **qualitatively different representation** whose
 per-weight error is comparable to the weight magnitude itself. That ternary networks train at all is
 a non-obvious empirical fact — established by the BitNet line of work at scale, and the reason
-MoMGQE cites it.
+MoMQGE cites it.
 
 Two implications for the experiment:
 
@@ -1138,7 +1145,304 @@ question from RQ1.
 
 ---
 
-## 14. Checklist
+## 14. v2: The unified quantization engine (proposed)
+
+**Status: PROPOSED.** Not implemented. §1–§13 describe the v1 quantizers, which remain the reference
+implementation and the **Baseline**. Source: [`010-update_arch.md`](010-update_arch.md).
+
+v2 needs one engine that can produce **four** weight representations from the same FP32 master
+tensor, selected per expert by a learnable controller:
+
+```
+PRECISION_CHOICES = [ "ternary", "int2", "int4", "int8" ]
+```
+
+### 14.1 What the engine must match, and what it must not change
+
+The proposal is explicit that its reference implementation is *not* a drop-in replacement:
+
+> This is a Reference Implementation, not a direct substitute for your current Quantizers. The
+> scaling details, tensor dimensions, and activation quantization must be matched against
+> `layers.py` before merging.
+
+Concretely, the engine MUST preserve every v1 property that is not deliberately being changed:
+
+| v1 property | Must survive into v2? |
+|---|---|
+| Ternary: abs-**mean** scale, per tensor, `alpha = max(mean(\|W\|), eps)` | **Yes, unchanged** (§8.1) |
+| Uniform weights: **per-output-channel** scales | **Yes** — the new `int2/int4/int8` paths inherit it |
+| Activations: per-token symmetric INT8 `[-128, 127]`, recomputed every forward pass | **Yes, unchanged** (§8.3) |
+| Same activation quantizer for every expert group | **Yes** — it MUST NOT vary with the learned weight precision |
+| STE as `W + stop_gradient(Q(W) - W)` | **Yes, unchanged** (§7) |
+| Scale floor `max(computed, eps)` | **Yes, unchanged** (invariant A4) |
+| Rounding mode identical across variants | **Yes** |
+
+The last row of §8.5's coverage checklist — "both expert groups use identical topology, `d_ff`,
+activation quantizer, and bias settings" — generalizes in v2 to: **all four precision paths use
+identical topology, `d_ff`, activation quantizer, and bias settings.** Only the weight
+representation differs. If the activation quantizer were allowed to vary with the learned precision,
+the experiment would no longer isolate the weight-precision effect.
+
+### 14.2 Symmetric uniform quantization for 2 / 4 / 8-bit
+
+The proposal's general form, with the corrected asymmetric range:
+
+```
+RANGE       q_min = -2^(b-1)                q_max = 2^(b-1) - 1
+
+SCALE       s_j   = max( max_i |W[j,i]| , eps ) / q_max        (per output channel j)
+
+QUANTIZE    q[j,i]     = clip( round( W[j,i] / s_j ), q_min, q_max )
+DEQUANTIZE  W_hat[j,i] = q[j,i] * s_j
+```
+
+Resulting level sets:
+
+| `b` | `q_min` | `q_max` | Levels | Count | Matches a v1 operator? |
+|---|---|---|---|---|---|
+| 2 | −2 | +1 | `{−2, −1, 0, +1}` | 4 | n/a — v1 has no 2-bit weight quantizer |
+| 4 | −8 | +7 | `−8 … +7` | 16 | n/a — v1 INT4 is the variant-B baseline only |
+| 8 | −128 | +127 | `−128 … +127` | 256 | **No.** v1 INT8 weights use `[-127, +127]` = **255** levels (§8.2) |
+
+That last row is decision **D4** from [Document 01 §13.6](01-architecture-overview.md): v2's 8-bit
+**MUST** reuse v1's `[-127, +127]` weight range, not `[-128, +127]`. If it does not, the
+Baseline-vs-E1 comparison (router change only) is confounded by a simultaneous change to the INT8
+weight operator, and the experiment cannot attribute the result to the router. The one extra
+negative level is not worth the confound.
+
+### 14.3 The 2-bit correction
+
+The proposal flags this itself, and it is worth stating the arithmetic in full because the naive
+formula silently produces a **ternary** quantizer.
+
+The drafted formula uses only `q_max`:
+
+```
+q_max = 2^(b-1) - 1
+```
+
+At `b = 2`:
+
+```
+q_max = 2^(2-1) - 1 = 2^1 - 1 = 1
+clip( round(W/s), -q_max, +q_max ) = clip( ..., -1, +1 )
+-> reachable levels: { -1, 0, +1 }  =  3 levels, NOT 4
+```
+
+So the drafted formula, applied at 2 bits, yields **exactly a ternary symbol set** with an abs-max
+scale. That is a real bug: the `int2` choice would collapse into `ternary` with a different scale
+convention, and the precision learner would be choosing between three distinct options, not four.
+
+The correction uses both bounds:
+
+```
+q_min = -2^(b-1) = -2        q_max = 2^(b-1) - 1 = +1
+-> levels { -2, -1, 0, +1 } = 4 levels
+```
+
+**But the corrected range is not symmetric about zero**, and a symmetric scale `s` must therefore
+sacrifice something. Three conventions are possible; exactly one is recommended:
+
+| Convention | Scale | Consequence | Verdict |
+|---|---|---|---|
+| **A** | `s = max\|W\| / q_max = max\|W\| / 1` | `round(W/s) ∈ [-1, +1]` after clipping, so the `−2` level is **never produced**. 4 nominal levels, 3 reachable. | **Rejected** — reproduces the original bug |
+| **B** | `s = max\|W\| / 2` | `W/s ∈ [-2, +2]`; the `+2` case is clipped to `+1`. All 4 levels reachable, but the **positive tail saturates** while the negative tail does not. | **Recommended** |
+| **C** | Asymmetric zero point (`z = -1`) | All 4 levels used evenly in the representable range; but breaks invariant **A5** ("the channel uses the full range" symmetrically) and complicates per-channel scale arithmetic | **Ablation only** |
+
+Convention B's asymmetry is real and MUST be disclosed: under B, a weight tensor is clipped at
+`+max|W|/2` on the positive side and at `−max|W|` on the negative side. If the weight distribution is
+symmetric, roughly the top ~25% of positive magnitudes saturate. This is a genuine accuracy cost of
+2-bit symmetric quantization and is the reason the proposal's own level table lists `2-bit` as a
+*4-level* target rather than claiming parity with ternary's error profile.
+
+Two further consequences the proposal does not state:
+
+1. **`int2` and `ternary` are not the same operator, even at the same nominal bit width.**
+   Ternary uses an **abs-mean** scale with 3 symbols; `int2` uses an **abs-max-derived** scale with
+   4 symbols. Neither dominates the other in error for a given tensor — the right choice depends on
+   the weight distribution. A run in which the learner picks `int2` for every expert and a run in
+   which it picks `ternary` for every expert are *not* interchangeable, and neither is a "2-bit
+   model" in the same sense.
+2. **The theoretical cost vector cannot distinguish them, and neither can the physical one.** See
+   [§14.7](#147-bit-accounting-for-four-precision-choices).
+
+### 14.4 Ternary is unchanged
+
+`ternary` MUST be the v1 operator from §8.1, byte for byte: abs-mean scale, per tensor, threshold
+`0.7 * alpha`, symbols exactly in `{−1, 0, +1}`, invariant A1 asserted after every update. The
+proposal says so explicitly ("for Ternary we keep the existing Abs-Mean Scaling"). Any drift here
+would break comparability with the v1 Baseline, whose ternary experts are 8 of 10.
+
+### 14.5 LearnablePrecision: the soft mixture
+
+The controller holds four learnable logits per expert and nothing else — no network:
+
+```
+alpha_e ∈ R^4      for each expert e
+P(b|e) = softmax( alpha_e / tau )        over b in {ternary, int2, int4, int8}
+```
+
+During Stages 1–3 the effective weight is the **probability-weighted mixture of the four quantized
+branches**:
+
+```
+W_eff,e = sum_b P(b|e) * Q_b(W_e)
+```
+
+Properties that MUST be understood before implementing:
+
+- **All four branches are computed.** The mixture is a convex combination of four separately
+  quantized tensors, so quantization work per expert is ~4x during Stages 1–3. This dominates Stage-3
+  cost and MUST appear in the training-time budget.
+- **A mixture of quantized weights is not a quantized weight.** `W_eff,e` is a dense FP tensor whose
+  values are *not* in any level set. It cannot be packed, and no kernel can execute it. The proposal
+  says this directly: mixing quantized weights "is not an actual execution of 2-bit or 4-bit."
+- **Gradient reaches `alpha_e` only through `P(b|e)`.** `∂L/∂alpha_e` is proportional to the
+  difference between the branch losses, scaled by `1/tau`. With `tau = 2.0` the controller's
+  gradients are halved relative to `tau = 1.0` at the same logits.
+- **The controller has no gradient path to the expert's master weights except through the mixture
+  weights.** It cannot, for example, push a weight toward a value that quantizes well.
+
+### 14.6 Hard precision selection (Stage 4)
+
+At Stage 4 the mixture is removed and each expert is pinned to a single representation:
+
+```
+b*(e)  = argmax_b P(b|e)
+W_eff,e = Q_{b*(e)}(W_e)
+```
+
+Three requirements:
+
+1. `argmax` ties MUST be broken deterministically and identically across runs (record the tie-break
+   rule in the run config).
+2. The model MUST be **re-evaluated** after hard selection with the actual quantization path. The
+   proposal is unambiguous: "we do not consider the experiment successful until we re-evaluate the
+   model after Hard Selection using actual quantization."
+3. The **soft-to-hard gap** MUST be measured, not assumed. Define:
+
+```
+gap      = L_val(hard)  - L_val(soft)
+recovery = L_val(hard)  - L_val(hard + fine-tune)
+```
+
+   A large `gap` with a small `recovery` means the soft phase was measuring something the deployed
+   model does not have. This is risk 4 of the proposal's five, and it is the one most likely to
+   invalidate a positive result. See [Document 08 §16.8](08-evaluation.md).
+
+### 14.7 Bit accounting for four precision choices
+
+§9's three conventions are unchanged. v2 extends them by defining **two** cost vectors, one per
+convention, because the two conventions genuinely disagree about `ternary`:
+
+```
+PRECISION_COSTS_THEORETICAL = [ 1.585,  2,  4,  8 ]     # log2(3), 2, 4, 8
+PRECISION_COSTS_PHYSICAL    = [ 2,      2,  4,  8 ]     # INT2 container, 2, 4, 8
+                                ternary int2 int4 int8
+```
+
+Per-layer pool budgets at `E = 10` (bit-units per weight element position, same normalization as
+§9.3):
+
+| Allocation | Theoretical | Physical |
+|---|---|---|
+| all `ternary` | `10 * 1.585 = 15.85` | `10 * 2 = 20` |
+| all `int2` | `10 * 2 = 20.00` | `10 * 2 = 20` |
+| all `int4` | `10 * 4 = 40.00` | `10 * 4 = 40` |
+| all `int8` | `10 * 8 = 80.00` | `10 * 8 = 80` |
+| 8 `ternary` + 2 `int8` | `12.68 + 16 = 28.68` | `16 + 16 = 32` |
+| 8 `int2` + 2 `int8` | `16.00 + 16 = 32.00` | `16 + 16 = 32` |
+
+The fifth row is **exactly the v1 Baseline** (`28.68` / `32`), which is the useful anchor: it means
+v2 can be initialized to reproduce v1's budget and then deviate from it under the budget loss.
+
+The sixth row is the trap. `8 int2 + 2 int8` is **physically identical** to v1 (`32` units) but
+**theoretically 11.6% larger**:
+
+```
+(32.00 - 28.68) / 28.68 = 3.32 / 28.68 = 11.58%
+```
+
+So a report that states only the physical budget cannot distinguish "the learner found a
+budget-neutral allocation" from "the learner spent 11.6% more theoretical budget." Per §9.1 and
+[README §7](README.md), **both conventions MUST be reported for every v2 memory number**, exactly as
+for v1. The v1 convention — physical INT2 primary, theoretical secondary — is unchanged; v2 simply
+has four rows instead of two.
+
+**The storage-identity problem (decision D2).** Under the physical convention, `ternary` and `int2`
+cost the same 2 bits. Under the theoretical convention they differ by `2 - 1.585 = 0.415` bits per
+weight. Therefore:
+
+- A v2 run whose learned allocation is "all ternary" and one whose allocation is "all int2" produce
+  **identical serialized bytes** and **different theoretical budgets**.
+- A reader cannot tell from a physical-only report which one was learned.
+- The precision distribution MUST therefore be reported **by name**, per expert, in addition to the
+  byte totals. See [Document 08 §16.2](08-evaluation.md).
+
+### 14.8 Per-expert scale overhead
+
+Each expert has `393,216` weights (§10.1 of [Document 01](01-architecture-overview.md)). Scale
+metadata differs sharply across the four choices:
+
+| Choice | Packed values | Scales | Scale bytes (FP32) | Overhead vs values |
+|---|---|---|---|---|
+| `ternary` | `393,216 * 2 / 8 = 98,304 B` | 3 (per tensor) | `12 B` | `0.012%` |
+| `int2` | `393,216 * 2 / 8 = 98,304 B` | 1,280 (per output channel) | `5,120 B` | `5.21%` |
+| `int4` | `393,216 * 4 / 8 = 196,608 B` | 1,280 | `5,120 B` | `2.60%` |
+| `int8` | `393,216 * 8 / 8 = 393,216 B` | 1,280 | `5,120 B` | `1.30%` |
+
+The `int2` row is the important one: **at 2 bits, per-channel scale metadata is 5.2% of the payload**,
+versus 0.012% for ternary. A v2 model with many `int2` experts therefore carries proportionally more
+metadata than a v1 model, and the metadata MUST be counted in the serialized-byte report
+(§9.4's rule, unchanged). Per-tensor scaling would cut this to `12 B` but would degrade accuracy;
+that is a legitimate ablation, not a silent default.
+
+### 14.9 New invariants to assert (v2)
+
+Extends §8.5's A1–A6. B1–B7 apply to the proposed engine only:
+
+```
+B1  for every expert e and every choice b: unique( round(W_hat / s) ) subset of [q_min(b), q_max(b)]
+B2  ternary path: A1 still holds exactly (no regression from the v1 operator)
+B3  the 2-bit path produces at least one -2 and at least one +1 on a non-degenerate tensor
+    -> test: a tensor with max|W| > 0 must exercise all 4 levels under convention B
+B4  every scale is finite and > 0 (A4 extended to all four paths)
+B5  P(b|e) sums to 1 over b for every e, and all entries are in (0, 1) at finite tau
+B6  alpha_e is exactly [E, 4]; no other learnable parameter exists in the controller
+B7  at Stage 4, W_eff,e equals Q_{b*(e)}(W_e) exactly, with no residual mixture term
+```
+
+B3 is the direct regression test for the [§14.3](#143-the-2-bit-correction) bug: if the 2-bit path
+never emits `-2`, convention A has been implemented by accident and `int2` is silently ternary.
+
+### 14.10 Accumulation range for the new widths
+
+§12.2 establishes that INT8 matmul needs INT32 accumulation. The new widths need the same check.
+Worst case over `d = 256` terms, with weights at their largest reachable magnitude and activations
+in `[-128, 127]`:
+
+```
+int2 : 256 * 2   * 128 =      65,536    FP16 max = 65,504  -> OVERFLOWS by 32
+int4 : 256 * 8   * 128 =     262,144                        -> OVERFLOWS by 4.0x
+int8 : 256 * 127 * 128 =   4,161,536                        -> OVERFLOWS by 63.5x
+```
+
+The `int2` line deserves attention precisely because it is marginal: `65,536` exceeds FP16's
+`65,504` by **32**, which is `0.05%`. An FP16-accumulating 2-bit kernel will therefore overflow only
+on inputs that saturate both the weight and the activation range simultaneously — an intermittent,
+magnitude-dependent wrong answer rather than an obvious failure. It will pass casual testing and fail
+in production. **All four widths MUST accumulate in INT32**, and the `int2` case MUST have a
+dedicated saturation test, not just a "typical input" test.
+
+(§12.2's `4,129,024` uses `127` for both operands; the true worst case with the v1 activation range
+`[-128, 127]` is `4,161,536`. Both overflow FP16 by roughly 63x, so the conclusion is unchanged.)
+
+---
+
+## 15. Checklist
+
+Items marked **[v2]** apply to the proposed MoMQGE-LP engine only. The v1 Baseline MUST satisfy the
+unmarked items and MUST NOT be modified to satisfy the **[v2]** ones.
 
 **Formats and mixed precision**
 
@@ -1188,3 +1492,30 @@ question from RQ1.
       reported rather than described as identical.
 - [ ] Peak runtime resident bytes reported separately from serialized bytes.
 - [ ] It is stated plainly that fake quantization yields **no** memory or speed benefit.
+
+**v2 engine [v2]**
+
+- [ ] **[v2]** All four precision paths share identical topology, `d_ff`, bias settings, and the
+      **same** per-token INT8 activation quantizer.
+- [ ] **[v2]** `ternary` path is byte-identical to the v1 §8.1 operator; A1 still asserted every step.
+- [ ] **[v2]** Uniform paths use **per-output-channel** scales, matching v1 §8.2.
+- [ ] **[v2]** The 8-bit weight range is `[-127, +127]` (255 levels), **not** `[-128, +127]`
+      (decision D4). Asserted, not assumed.
+- [ ] **[v2]** The 2-bit scale convention (A / B / C from §14.3) is chosen, recorded in the run
+      config, and identical across every run in the matrix.
+- [ ] **[v2]** Invariant **B3** passes: the 2-bit path emits all four levels `{−2, −1, 0, +1}` on a
+      non-degenerate tensor. A 2-bit path that never emits `−2` is silently ternary.
+- [ ] **[v2]** Invariants B1–B7 asserted in the training loop, not once at construction.
+- [ ] **[v2]** Stage-4 `argmax` tie-break rule recorded and deterministic.
+- [ ] **[v2]** All four widths accumulate in **INT32**; the `int2` saturation case
+      (`256 * 2 * 128 = 65,536 > 65,504`) has a dedicated test.
+- [ ] **[v2]** Per-expert scale metadata counted in the serialized-byte report, including the 5.21%
+      `int2` overhead.
+- [ ] **[v2]** Both cost vectors reported for every memory number:
+      theoretical `[1.585, 2, 4, 8]` and physical `[2, 2, 4, 8]`.
+- [ ] **[v2]** The learned precision allocation is reported **by name per expert**, because
+      `ternary` and `int2` are physically indistinguishable in bytes.
+- [ ] **[v2]** The soft-mixture 4x quantization cost is included in the training-time budget.
+- [ ] **[v2]** It is stated plainly that the soft mixture is **not** an executable quantized
+      representation and yields no memory or speed benefit, exactly as for v1 fake quantization.
+- [ ] **[v2]** Soft-to-hard `gap` and `recovery` measured and reported, not assumed small.

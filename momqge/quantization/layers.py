@@ -1,6 +1,6 @@
 """Quantization-aware layers: :class:`BitLinear`, :class:`Int8Linear`, :class:`QuantEmbedding`.
 
-These are the three quantized modules of the MoMGQE precision map (``docs/04`` §8.4): ternary expert
+These are the three quantized modules of the MoMQGE precision map (``docs/04`` §8.4): ternary expert
 weights, INT8 weights, and the INT8 embedding table. Each module keeps a **latent FP32 master
 weight** that the optimizer updates, and applies a fake quantizer to it inside ``forward``.
 
@@ -14,7 +14,7 @@ Both linear classes expose a :attr:`precision` string so that a dispatcher can s
 whether the selected experts are INT8 or ternary, while the aggregator consumes a common FP16 output
 contract (``docs/05`` §8.6).
 
-Biases are disabled everywhere in MoMGQE (``docs/01`` §8.2): passing ``bias=True`` raises
+Biases are disabled everywhere in MoMQGE (``docs/01`` §8.2): passing ``bias=True`` raises
 ``ValueError``.
 """
 
@@ -42,7 +42,7 @@ _EMBEDDING_INIT_STD: float = 0.02
 
 
 def _reject_bias(bias: bool, class_name: str) -> None:
-    """Raise if a caller asks for a bias, which MoMGQE disables everywhere.
+    """Raise if a caller asks for a bias, which MoMQGE disables everywhere.
 
     Args:
         bias: The requested bias flag.
@@ -53,7 +53,7 @@ def _reject_bias(bias: bool, class_name: str) -> None:
     """
     if bias:
         raise ValueError(
-            f"{class_name} does not support bias=True: MoMGQE disables biases everywhere "
+            f"{class_name} does not support bias=True: MoMQGE disables biases everywhere "
             "(docs/01 §8.2) so that every parameter has an explicit precision rule."
         )
 

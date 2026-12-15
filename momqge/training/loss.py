@@ -1,4 +1,4 @@
-"""The combined training loss for MoMGQE (docs/03 §5, docs/05 §6.2).
+"""The combined training loss for MoMQGE (docs/03 §5, docs/05 §6.2).
 
 The objective is the language-modeling cross-entropy plus a weighted load-balancing term:
 

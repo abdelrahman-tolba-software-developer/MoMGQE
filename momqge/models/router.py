@@ -1,4 +1,4 @@
-"""Global learned router for the MoMGQE MoE sublayer (docs/05 §6).
+"""Global learned router for the MoMQGE MoE sublayer (docs/05 §6).
 
 One router per layer selects ``top_k`` experts over the WHOLE expert pool — never per
 group — so an INT8 expert and a ternary expert compete for the same slot (docs/05 §5).
@@ -13,7 +13,7 @@ Precision contract (docs/01 §9, docs/05 §6):
 * the router input is cast to ``moe.router_input_dtype`` (FP32 in the reference config) so
   the gating dot-product is not starved of precision before the softmax;
 * the aggregate output precision is FP16 (``moe.aggregation_precision``), enforced by the
-  dispatcher in :mod:`momgqe.models.moe`.
+  dispatcher in :mod:`momqge.models.moe`.
 
 Two signals are returned for every call: the raw load-balancing auxiliary loss
 (docs/05 §6.2) and the routing telemetry (``share_precise`` and per-expert fractions) that

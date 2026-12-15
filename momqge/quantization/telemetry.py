@@ -1,4 +1,4 @@
-"""Quantization telemetry for the MoMGQE training loop.
+"""Quantization telemetry for the MoMQGE training loop.
 
 The four signals required by ``docs/03`` §11.1 are implemented here: ternary zero-fraction per
 tensor, INT8 scale statistics (min/mean/max), latent weight norm, and the step-0 ternary health

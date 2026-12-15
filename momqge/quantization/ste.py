@@ -1,6 +1,6 @@
 """Fake-quantization operators with straight-through estimators (STE).
 
-This module implements the exact MoMGQE quantizers of ``docs/04`` §8 (manuscript §5.1 and §5.2) and
+This module implements the exact MoMQGE quantizers of ``docs/04`` §8 (manuscript §5.1 and §5.2) and
 the reference snippets of the design notes (Steps 3-4):
 
 * :func:`ternary_ste` -- per-TENSOR, **abs-mean** ternary weights in ``{-1, 0, +1} * alpha``.
@@ -300,7 +300,7 @@ def int8_act_scale(x: Tensor, eps: float = 1e-8) -> Tensor:
 
     This is a **dynamic** quantizer: the scale depends on the actual activation values of the
     current forward pass and is recomputed every time. There is no calibration set and no static
-    activation scale -- MoMGQE is QAT, not PTQ.
+    activation scale -- MoMQGE is QAT, not PTQ.
 
     Args:
         x: Activation tensor whose last dimension is the feature axis.

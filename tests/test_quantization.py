@@ -1,4 +1,4 @@
-"""Tests for the MoMGQE fake-quantization package.
+"""Tests for the MoMQGE fake-quantization package.
 
 Covers the quantizers of ``docs/04`` §8, the STE contract of ``docs/03`` §9.3 (T1/T2/T3), the
 invariants A1-A5 of ``docs/04`` §8.5, the quantized layers, and the quantization-error magnitudes of
@@ -21,7 +21,7 @@ import torch.nn.functional as F
 from torch import Tensor
 from torch.nn import Module
 
-from momgqe.quantization import (
+from momqge.quantization import (
     BitLinear,
     Int8Linear,
     QuantEmbedding,
@@ -399,7 +399,7 @@ def test_layers_quantize_their_input_activations() -> None:
 
 
 def test_bias_is_rejected() -> None:
-    """Check 9: ``bias=True`` raises ``ValueError`` because MoMGQE disables biases."""
+    """Check 9: ``bias=True`` raises ``ValueError`` because MoMQGE disables biases."""
     with pytest.raises(ValueError, match="bias"):
         BitLinear(4, 8, bias=True)
     with pytest.raises(ValueError, match="bias"):

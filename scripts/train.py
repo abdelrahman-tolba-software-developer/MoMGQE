@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Config-driven end-to-end training driver for MoMGQE (docs/03).
+"""Config-driven end-to-end training driver for MoMQGE (docs/03).
 
 Turns a raw text corpus into a trained checkpoint in one command:
 
@@ -13,7 +13,7 @@ periodic validation, JSONL telemetry, and checkpoints -> write the final checkpo
 manifest.
 
 This is an application-layer script, so importing ``torch`` here is expected; the package root
-``momgqe`` stays torch-free.
+``momqge`` stays torch-free.
 """
 
 from __future__ import annotations
@@ -30,16 +30,16 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from momgqe.config import apply_overrides, load_config, resolve_variant
-from momgqe.data import build_dataset, load_token_array, load_tokenizer, read_meta
-from momgqe.data.dataset import PackedDataset
-from momgqe.models import build_model
-from momgqe.training import Trainer
-from momgqe.training.checkpoint import build_manifest, write_manifest
-from momgqe.utils.logging import JsonlMetricWriter, get_logger
-from momgqe.utils.seeding import seed_everything
+from momqge.config import apply_overrides, load_config, resolve_variant
+from momqge.data import build_dataset, load_token_array, load_tokenizer, read_meta
+from momqge.data.dataset import PackedDataset
+from momqge.models import build_model
+from momqge.training import Trainer
+from momqge.training.checkpoint import build_manifest, write_manifest
+from momqge.utils.logging import JsonlMetricWriter, get_logger
+from momqge.utils.seeding import seed_everything
 
-_LOGGER = get_logger("momgqe.train")
+_LOGGER = get_logger("momqge.train")
 
 
 def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -51,7 +51,7 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     Returns:
         The parsed namespace.
     """
-    parser = argparse.ArgumentParser(description="Train a MoMGQE run (docs/03).")
+    parser = argparse.ArgumentParser(description="Train a MoMQGE run (docs/03).")
     parser.add_argument("--config", default=None, help="path to a YAML config (defaults to packaged default.yaml)")
     parser.add_argument("--variant", choices=["A", "B", "C"], default=None, help="expert inventory (docs/04 §9.3)")
     parser.add_argument("--seed", type=int, default=None, help="run seed (overrides config)")

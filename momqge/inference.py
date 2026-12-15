@@ -1,4 +1,4 @@
-"""Autoregressive inference for MoMGQE (docs/06).
+"""Autoregressive inference for MoMQGE (docs/06).
 
 This is a reference decoder, not a deployed one. It re-runs the full forward over the growing
 context each step (no KV cache) — correct and simple, ``O(T^2)`` in the context, which is fine
@@ -39,7 +39,7 @@ def generate(
     """Extend ``prompt_ids`` by up to ``max_new_tokens`` autoregressively.
 
     Args:
-        model: A :class:`~momgqe.models.transformer.MoMGQE` in ``eval()`` mode.
+        model: A :class:`~momqge.models.transformer.MoMQGE` in ``eval()`` mode.
         prompt_ids: Long tensor ``[B, T0]`` of prompt token ids (already on any device; it is
             moved to the model device).
         max_new_tokens: Upper bound on newly generated tokens per row.
@@ -103,8 +103,8 @@ def generate_text(
     """Encode a text prompt, :func:`generate`, and decode the newly produced tokens.
 
     Args:
-        model: A trained MoMGQE in any mode (set to ``eval`` internally by :func:`generate`).
-        tokenizer: A :class:`~momgqe.data.tokenizer.Tokenizer` (duck-typed on ``encode`` /
+        model: A trained MoMQGE in any mode (set to ``eval`` internally by :func:`generate`).
+        tokenizer: A :class:`~momqge.data.tokenizer.Tokenizer` (duck-typed on ``encode`` /
             ``decode`` / ``bos_id`` / ``eos_id``).
         prompt: The conditioning text.
         max_new_tokens: Upper bound on new tokens.

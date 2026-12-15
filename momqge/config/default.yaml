@@ -1,5 +1,5 @@
 # =============================================================================
-# MoMGQE reference configuration
+# MoMQGE reference configuration
 #
 # This file is the base configuration for every run. It reproduces the reference
 # configuration of docs/README.md §3 (manuscript Appendix A) and extends it with the
@@ -98,8 +98,8 @@
 #
 # =============================================================================
 
-run_id: momgqe-dev
-variant: C          # A = all-ternary, B = all-4-bit, C = MoMGQE mixed
+run_id: momqge-dev
+variant: C          # A = all-ternary, B = all-4-bit, C = MoMQGE mixed
 seed: 0
 
 model:
@@ -178,7 +178,7 @@ training:
 data:
   corpus: tinystories
   raw_corpus_path: artifacts/raw
-  tokenizer_path: artifacts/tokenizer/momgqe_bpe.model
+  tokenizer_path: artifacts/tokenizer/momqge_bpe.model
   train_tokens_path: artifacts/data/train_tokens.uint16.bin
   val_tokens_path: artifacts/data/val_tokens.uint16.bin
   test_tokens_path: artifacts/data/test_tokens.uint16.bin

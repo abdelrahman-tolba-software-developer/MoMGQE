@@ -1,6 +1,6 @@
 # 07 — Scaling & Parallelism
 
-The memory model of training, the four axes of parallelism, how they compose, and what MoMGQE's
+The memory model of training, the four axes of parallelism, how they compose, and what MoMQGE's
 mixed-precision MoE structure changes about each. Ends with the concrete scale-up path from the
 4-layer prototype.
 
@@ -24,8 +24,8 @@ dispatch; [08 §8](08-evaluation.md) for the systems measurements this enables.
 9. [Composing the axes: 3D and 4D parallelism](#9-composing-the-axes-3d-and-4d-parallelism)
 10. [Communication analysis](#10-communication-analysis)
 11. [Scaling laws and MoE](#11-scaling-laws-and-moe)
-12. [MoMGQE at starter scale: what is actually needed](#12-momgqe-at-starter-scale-what-is-actually-needed)
-13. [The MoMGQE scale-up path](#13-the-momgqe-scale-up-path)
+12. [MoMQGE at starter scale: what is actually needed](#12-momqge-at-starter-scale-what-is-actually-needed)
+13. [The MoMQGE scale-up path](#13-the-momqge-scale-up-path)
 14. [How quantization changes the parallelism calculus](#14-how-quantization-changes-the-parallelism-calculus)
 15. [Failure modes](#15-failure-modes)
 16. [Checklist](#16-checklist)
@@ -49,7 +49,7 @@ A fourth, MoE-specific pressure:
 |---|---|---|
 | **Expert pool too big** — the routed parameters dominate memory and are only sparsely used | OOM from expert weights; poor utilization | Expert parallelism |
 
-MoMGQE's premise attacks the fourth pressure by a different route: **make the experts cheap** rather
+MoMQGE's premise attacks the fourth pressure by a different route: **make the experts cheap** rather
 than distributing them. Ternary experts are 4x smaller than INT8 and 8x smaller than FP16, so the pool
 that would need expert parallelism at FP16 may fit on one device at ternary. That is a real
 architectural answer to a systems problem, and it is worth naming as such.
@@ -90,7 +90,7 @@ with `B * T * L` and is what limits the micro-batch.
 
 The commonly cited "16 bytes per parameter" assumes the stored FP16 copy.
 
-### 2.3 MoMGQE's QAT memory
+### 2.3 MoMQGE's QAT memory
 
 The quantization-aware training loop adds a wrinkle: **quantized values are derived, not stored as
 master copies**, but the latent FP32 weights are still the optimization target
@@ -107,7 +107,7 @@ per parameter:
                                  14 bytes
 ```
 
-So MoMGQE's QAT state is **14 bytes per parameter — the same as ordinary mixed-precision training.**
+So MoMQGE's QAT state is **14 bytes per parameter — the same as ordinary mixed-precision training.**
 Quantization saves nothing here. This is the concrete form of the manuscript's insistence that fake
 quantization provides no memory benefit (§5, §10).
 
@@ -150,7 +150,7 @@ and comfortably on a laptop. At `V = 8k` the logits halve and the total drops to
 
 ### 2.5 The conclusion that follows
 
-> **No parallelism is required for the MoMGQE prototype.** Not data parallelism for memory reasons,
+> **No parallelism is required for the MoMQGE prototype.** Not data parallelism for memory reasons,
 > not ZeRO, not tensor parallelism, not pipeline parallelism, not expert parallelism.
 
 Data parallelism may still be wanted for **throughput** — running 3 variants × 3 seeds × an LR sweep is
@@ -215,7 +215,7 @@ With data parallelism and an MoE layer, each device sees a different micro-batch
 
 1. **The load-balancing loss is computed on local statistics.** `frac_e` on device 0 differs from
    device 1. The gradient all-reduce averages them, which is approximately correct but not identical to
-   computing the balance loss over the global batch. At `D = 1` (MoMGQE's case) this is moot.
+   computing the balance loss over the global batch. At `D = 1` (MoMQGE's case) this is moot.
 
 2. **Expert utilization is uneven across devices.** Even with a globally balanced router, a given
    micro-batch may route heavily to a subset of experts. This creates **straggler devices** — one
@@ -223,14 +223,14 @@ With data parallelism and an MoE layer, each device sees a different micro-batch
    performance problem in MoE data parallelism at scale, and one motivation for expert parallelism
    (§7), which makes expert load a communication problem rather than a compute-imbalance problem.
 
-For MoMGQE's reference loop implementation (§8.2 of Document 05), expert execution is a Python loop,
+For MoMQGE's reference loop implementation (§8.2 of Document 05), expert execution is a Python loop,
 so imbalance shows up as variable loop iterations rather than as a kernel-level straggler. Still worth
 logging per-device expert utilization if `D > 1`.
 
 ### 3.6 Determinism
 
 All-reduce reduction order depends on the ring topology and is not guaranteed stable across runs or
-configurations. FP addition is not associative, so results differ in the last bits. For MoMGQE's
+configurations. FP addition is not associative, so results differ in the last bits. For MoMQGE's
 3-seed protocol this is acceptable — the seeds already produce different results by design. It does
 mean **bit-exact reproduction across different device counts is impossible**, which should be stated
 rather than discovered.
@@ -280,9 +280,9 @@ memory back (keeping parameters gathered), which is the usual tuning knob.
 
 ### 4.4 Interaction with quantization-aware training
 
-This is where MoMGQE's design creates a genuine complication.
+This is where MoMQGE's design creates a genuine complication.
 
-FSDP shards the **FP32 latent master weights**. But MoMGQE's quantizers operate on the **full weight
+FSDP shards the **FP32 latent master weights**. But MoMQGE's quantizers operate on the **full weight
 tensor**:
 
 | Quantizer | Granularity | Shardable? |
@@ -305,7 +305,7 @@ Options:
 | All-gather the full ternary weight before quantizing | Same as FSDP's parameter all-gather; the quantizer runs on the gathered tensor | Correct, and this is what a standard FSDP implementation does anyway for the forward pass — the quantizer simply runs after the gather |
 | Per-shard abs-mean scales | No extra communication | **Changes the quantizer.** Each shard gets its own scale, so the effective representation is no longer per-tensor. A deviation from the spec |
 | Cached scale from the previous step | No communication | Stale by one step; probably fine in practice but is an approximation to disclose |
-| Do not use FSDP stage 3 | No complication | **The right answer for MoMGQE** (§12) |
+| Do not use FSDP stage 3 | No complication | **The right answer for MoMQGE** (§12) |
 
 The first option is what actually happens in practice: FSDP all-gathers parameters for the forward pass
 regardless, and the fake quantizer runs on the gathered tensor. So the complication is smaller than it
@@ -324,7 +324,7 @@ memory : activations drop from O(L) to O(sqrt(L)) or O(1) per layer
 compute: ~33% more FLOPs (one extra forward pass)
 ```
 
-For MoMGQE's starter configuration, activations are ~354 MB (§2.4) — checkpointing is unnecessary. It
+For MoMQGE's starter configuration, activations are ~354 MB (§2.4) — checkpointing is unnecessary. It
 becomes relevant when `d`, `T`, or `L` grows.
 
 An MoE-specific subtlety: recomputing the forward pass during backward **re-runs the router**, and the
@@ -360,7 +360,7 @@ combine: ALL-REDUCE over the W_o partial sums
 Because heads are independent, there is **no communication inside the attention computation** — only
 one all-reduce at the end. This is why attention tensor-parallelizes so cleanly.
 
-For MoMGQE with `h = 4`: TP degrees 2 and 4 are possible. TP > 4 would require splitting individual
+For MoMQGE with `h = 4`: TP degrees 2 and 4 are possible. TP > 4 would require splitting individual
 heads, which is much less clean.
 
 ### 5.3 MLP / expert: shard by hidden dimension
@@ -383,7 +383,7 @@ row-then-column arrangement.
 
 ### 5.4 SwiGLU under tensor parallelism
 
-MoMGQE's experts use **three** projections ([Document 01 §8.2](01-architecture-overview.md#82-gated-linear-units-and-swiglu)):
+MoMQGE's experts use **three** projections ([Document 01 §8.2](01-architecture-overview.md#82-gated-linear-units-and-swiglu)):
 
 ```
 Expert(x) = W_down ( SiLU(W_gate x) ⊗ (W_up x) )
@@ -419,7 +419,7 @@ Applying TP to an MoE layer means each expert's weights are sharded across devic
 
 The ternary scale issue recurs. Under TP, computing the abs-mean scale of a sharded ternary tensor
 requires an all-reduce of `sum(|W|)` and `count`. That is **one small scalar all-reduce per ternary
-tensor per forward pass** — 96 of them for MoMGQE. Cheap in bytes (each is a single float), but 96
+tensor per forward pass** — 96 of them for MoMQGE. Cheap in bytes (each is a single float), but 96
 collective launches per forward pass is significant latency at small scale.
 
 Mitigations: fuse the scale reductions across all ternary tensors in a layer into one collective, or
@@ -439,7 +439,7 @@ makes TP very sensitive to interconnect bandwidth:
 
 Rule of thumb: **TP degree ≤ GPUs per node**, and usually TP = 2, 4, or 8.
 
-For MoMGQE, `h = 4` and `d_ff = 512` cap useful TP at 4 regardless of interconnect.
+For MoMQGE, `h = 4` and `d_ff = 512` cap useful TP at 4 regardless of interconnect.
 
 ---
 
@@ -512,24 +512,24 @@ then stages containing more MoE work become stragglers
 ```
 
 For a homogeneous Transformer where every layer has an MoE block, this is not an issue — all layers
-cost the same. MoMGQE is homogeneous in this sense (all 4 layers are identical), so a straightforward
+cost the same. MoMQGE is homogeneous in this sense (all 4 layers are identical), so a straightforward
 layer split works.
 
 But with `L = 4`, pipeline parallelism offers only `t ≤ 4` stages, and the bubble at small `m` would
-be large. **Pipeline parallelism is not useful at MoMGQE's depth.** It becomes relevant at `L ≥ 24`.
+be large. **Pipeline parallelism is not useful at MoMQGE's depth.** It becomes relevant at `L ≥ 24`.
 
 ### 6.6 A quantization-specific pipeline consideration
 
-If different layers had different precision profiles, pipeline stage costs would diverge further. MoMGQE
+If different layers had different precision profiles, pipeline stage costs would diverge further. MoMQGE
 applies the same precision map at every layer, so this does not arise. It would arise in a design that
 used, say, FP16 experts in early layers and ternary in later layers — a layer-varying precision
-schedule, which is an interesting idea but not MoMGQE.
+schedule, which is an interesting idea but not MoMQGE.
 
 ---
 
 ## 7. Expert parallelism — the MoE axis
 
-This is the parallelism axis that MoE introduces and that MoMGQE would eventually need.
+This is the parallelism axis that MoE introduces and that MoMQGE would eventually need.
 
 ### 7.1 The mechanism
 
@@ -577,7 +577,7 @@ Per MoE layer, per direction:
 each of N tokens is sent to k devices (k = 2), carrying d values in FP16
    volume = N * k * d * 2 bytes
 
-for MoMGQE at B = 32, T = 256, d = 256, k = 2:
+for MoMQGE at B = 32, T = 256, d = 256, k = 2:
    N = 8192 tokens
    volume = 8192 * 2 * 256 * 2 = 8.4 MB per all-to-all, per layer, per direction
    x 4 layers x 2 directions (fwd) = 67 MB per forward pass
@@ -612,9 +612,9 @@ auxiliary loss of [Document 05 §6](05-mixture-of-experts.md#6-load-balancing-th
 serves double duty: it prevents expert collapse for quality reasons *and* prevents device stragglers
 for throughput reasons.
 
-### 7.5 MoMGQE's heterogeneous experts under EP — the sharp problem
+### 7.5 MoMQGE's heterogeneous experts under EP — the sharp problem
 
-Here is where MoMGQE's design creates a genuinely novel systems difficulty.
+Here is where MoMQGE's design creates a genuinely novel systems difficulty.
 
 Under EP, devices hold **different precision experts**:
 
@@ -645,11 +645,11 @@ per device at EP = 2     :  786,432 bytes
 ```
 
 The mixed inventory splits **perfectly by precision group at EP = 2**. That is a pleasing structural
-property of the 2-and-8 design and worth noting: MoMGQE's precise group and capacity group have
+property of the 2-and-8 design and worth noting: MoMQGE's precise group and capacity group have
 **identical packed memory**, so a precision-aligned EP=2 shard is automatically memory-balanced.
 
 At EP = 4 it does not split so cleanly (2 INT8 experts cannot be divided across 4 devices without
-splitting individual experts, which would require TP within EP). Practical EP degrees for MoMGQE are
+splitting individual experts, which would require TP within EP). Practical EP degrees for MoMQGE are
 therefore **1, 2, 5, or 10** — the divisors of the group structure — or else EP must be combined with
 TP.
 
@@ -669,7 +669,7 @@ reshuffle of activations between the attention and MoE sublayers. That reshuffle
 collective.
 
 This is the architecture of most production MoE systems and it is genuinely complex. It is also
-**entirely out of scope for MoMGQE's prototype** and should be described in the paper only as future
+**entirely out of scope for MoMQGE's prototype** and should be described in the paper only as future
 work.
 
 ---
@@ -688,7 +688,7 @@ are replicated across TP devices. Sequence parallelism shards those regions alon
 dimension instead, replacing the TP all-reduce with an all-gather + reduce-scatter pair. Same
 communication volume, but activation memory in the non-TP regions drops by `1/t`.
 
-Free win when TP is already in use. Does not help MoMGQE at `L = 4`, `T = 256`.
+Free win when TP is already in use. Does not help MoMQGE at `L = 4`, `T = 256`.
 
 ### 8.3 Context parallelism
 
@@ -698,9 +698,9 @@ Shard the **sequence** across devices for the attention computation itself. Each
 Ring attention is the standard implementation: devices pass `K`/`V` blocks around a ring, computing
 partial attention with online softmax rescaling, so no device ever holds the full `T x T` score matrix.
 
-Relevant only at long context. MoMGQE's `T = 256` makes it irrelevant — but the **scale-up path** may
+Relevant only at long context. MoMQGE's `T = 256` makes it irrelevant — but the **scale-up path** may
 want longer context, and the positional-encoding choice
-([Document 01 §7.5](01-architecture-overview.md#75-momgqe-status--an-open-decision)) determines
+([Document 01 §7.5](01-architecture-overview.md#75-momqge-status--an-open-decision)) determines
 whether extension is even possible. RoPE enables it; learned absolute embeddings cap the context at
 `T_max`.
 
@@ -742,7 +742,7 @@ DP = 1   (no replication)
 EP = 8   (within node, aligned with TP or orthogonal)
 ```
 
-### 9.3 Constraints from MoMGQE's shape
+### 9.3 Constraints from MoMQGE's shape
 
 | Axis | Constraint | Max useful degree |
 |---|---|---|
@@ -753,7 +753,7 @@ EP = 8   (within node, aligned with TP or orthogonal)
 | CP | `T = 256` | irrelevant |
 
 So the starter configuration has **very little parallelism headroom by construction**. This is not a
-defect — it is a prototype. But it does mean that scaling MoMGQE requires changing the shape
+defect — it is a prototype. But it does mean that scaling MoMQGE requires changing the shape
 (more heads, more layers, larger `d_ff`) and not just adding devices. Those changes interact with the
 precision design and are discussed in §13.
 
@@ -775,7 +775,7 @@ For a message of `M` bytes over `D` devices with bandwidth `β` and latency `α`
 | **All-to-all** | `M(D-1)/D` | `α D(D-1)` | **Latency scales quadratically** — the expensive part |
 
 The all-to-all's quadratic latency term is why expert parallelism struggles at high EP degrees with
-small messages. MoMGQE's all-to-all messages would be small (`d = 256` FP16 = 512 bytes per token per
+small messages. MoMQGE's all-to-all messages would be small (`d = 256` FP16 = 512 bytes per token per
 expert), so it would be **latency-bound, not bandwidth-bound**. At small scale this makes EP
 particularly unattractive.
 
@@ -792,9 +792,9 @@ Communication can be hidden behind computation:
 This is why TP is kept within a node and DP is pushed outward: TP's non-overlappable communication
 needs the fastest link.
 
-### 10.3 MoMGQE communication summary at scale
+### 10.3 MoMQGE communication summary at scale
 
-Assuming a hypothetical scaled-up MoMGQE with `L = 32`, `E = 64`, `k = 2`, `d = 4096`, EP = 8:
+Assuming a hypothetical scaled-up MoMQGE with `L = 32`, `E = 64`, `k = 2`, `d = 4096`, EP = 8:
 
 ```
 per MoE layer:
@@ -845,16 +845,16 @@ of MoE suggest:
 - There is an optimal `E` for a given `D`: too few experts underuses the memory budget; too many
   under-trains each expert.
 
-This directly bears on MoMGQE's ablation "ternary pool size: 8, 16, 32, 64 experts at fixed memory"
+This directly bears on MoMQGE's ablation "ternary pool size: 8, 16, 32, 64 experts at fixed memory"
 (manuscript §9). The prediction from scaling-law reasoning is that **additional ternary experts will
 help up to a point determined by the token budget, then stop helping.** At the starter scale's
 ~1B tokens and ~25M parameters, the data-per-expert ratio is already thin at `E = 10`; going to
 `E = 64` would give each expert ~1/6th the data. **The ablation is likely to show saturation early.**
 That is a hypothesis, not a result.
 
-### 11.3 The MoMGQE-specific scaling question
+### 11.3 The MoMQGE-specific scaling question
 
-MoMGQE introduces a quantity that dense and uniform-MoE scaling laws do not have: the **precision
+MoMQGE introduces a quantity that dense and uniform-MoE scaling laws do not have: the **precision
 mix**. The natural extension:
 
 ```
@@ -883,8 +883,8 @@ Specific mechanisms by which transfer could fail:
 
 | Mechanism | Direction |
 |---|---|
-| At larger `d`, ternary experts have more parameters to average over, so quantization error per *function* may be smaller (more redundancy) | Favors ternary at scale — MoMGQE's premise weakens |
-| At larger scale, routing specialization is more likely to emerge because there is more signal | Favors MoMGQE |
+| At larger `d`, ternary experts have more parameters to average over, so quantization error per *function* may be smaller (more redundancy) | Favors ternary at scale — MoMQGE's premise weakens |
+| At larger scale, routing specialization is more likely to emerge because there is more signal | Favors MoMQGE |
 | At larger `E`, the precise group's 20% share corresponds to more absolute experts | Neutral |
 | Larger models are more robust to quantization generally (over-parameterization absorbs error) | Favors ternary at scale |
 | Exact-task capability may emerge only above a capability threshold that the prototype never reaches | Makes the prototype result uninformative either way |
@@ -897,7 +897,7 @@ for the scale and must be made easier before the main experiment.
 
 ---
 
-## 12. MoMGQE at starter scale: what is actually needed
+## 12. MoMQGE at starter scale: what is actually needed
 
 Consolidating §2.4 and §9.3.
 
@@ -947,7 +947,7 @@ reproducible configuration, since single-device runs avoid all-reduce nondetermi
 
 ---
 
-## 13. The MoMGQE scale-up path
+## 13. The MoMQGE scale-up path
 
 What would have to change to test the same hypothesis at a scale where the answer matters more. This
 is speculative planning, clearly labelled as such — the manuscript does not specify a scale-up.
@@ -989,7 +989,7 @@ new problems:
 ```
 
 At this stage the systems problems of §7 become the dominant engineering effort, and they are exactly
-the problems MxMoE (reference [2]) addresses. MoMGQE would need either to build that machinery or to
+the problems MxMoE (reference [2]) addresses. MoMQGE would need either to build that machinery or to
 adopt it.
 
 ### 13.3 Stage 3: what ternary buys at scale
@@ -1002,7 +1002,7 @@ ternary pool      : 205 * 3 * d * d_ff * 0.25 bytes  +  51 * 3 * d * d_ff * 1 by
 
 ratio at d=4096, d_ff=11008:
    FP16     : 256 * 135M * 2  = 69 GB per layer
-   MoMGQE   : 205 * 135M * 0.25 + 51 * 135M * 1 = 6.9 + 6.9 = 13.8 GB per layer
+   MoMQGE   : 205 * 135M * 0.25 + 51 * 135M * 1 = 6.9 + 6.9 = 13.8 GB per layer
    -> 5x reduction
 ```
 
@@ -1015,11 +1015,11 @@ performance — and leave the memory half to arithmetic plus future systems work
 
 ## 14. How quantization changes the parallelism calculus
 
-A synthesis section, because the interaction is subtle and mostly works in MoMGQE's favour.
+A synthesis section, because the interaction is subtle and mostly works in MoMQGE's favour.
 
 ### 14.1 Quantization reduces the pressure that motivates parallelism
 
-| Pressure | Unquantized | MoMGQE quantized | Effect |
+| Pressure | Unquantized | MoMQGE quantized | Effect |
 |---|---|---|---|
 | Expert pool memory | `E * 3 * d * d_ff * 2` bytes | `0.2E * ... * 1 + 0.8E * ... * 0.25` | **~5x reduction** → higher `E` fits on one device → less EP needed |
 | Attention memory | `4 * d * d * 2` per layer | `4 * d * d * 1` per layer | 2x reduction → less TP pressure |
@@ -1030,7 +1030,7 @@ The last row is important and easy to get wrong. **Weight quantization does not 
 communication volume**, because collectives carry activations, not weights. So quantization helps the
 *memory* axis of parallelism but not the *communication* axis.
 
-Unless activations are quantized too — which MoMGQE does quantize (per-token INT8) but then
+Unless activations are quantized too — which MoMQGE does quantize (per-token INT8) but then
 dequantizes to FP16 for the matmul. A real deployment could keep the all-to-all payload in INT8,
 halving EP communication. That is a genuine, non-obvious systems benefit of the activation
 quantization already in the spec, and it would require the dispatch to carry INT8 payloads with their
@@ -1057,7 +1057,7 @@ The ternary per-tensor scale is the recurring obstacle (§4.4, §5.5). Two struc
 ### 14.3 Quantization changes what "balanced" means for EP
 
 Under EP with heterogeneous precisions, the natural sharding unit is **bytes, not experts** (§7.5).
-MoMGQE's 2-and-8 split happens to be exactly memory-balanced at EP = 2, which is a convenient
+MoMQGE's 2-and-8 split happens to be exactly memory-balanced at EP = 2, which is a convenient
 structural coincidence worth mentioning in the paper's systems discussion. It also means the precision
 groups align with device groups, so each device runs **one kernel family** at EP = 2 — no
 mixed-precision grouped GEMM needed. That is a substantial simplification and may be the single most

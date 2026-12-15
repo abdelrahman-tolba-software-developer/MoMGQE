@@ -1,6 +1,6 @@
 # 06 — Inference & Decoding
 
-How a trained MoMGQE checkpoint produces text: the two-phase generation process, KV-cache arithmetic
+How a trained MoMQGE checkpoint produces text: the two-phase generation process, KV-cache arithmetic
 for this specific model shape, decoding strategies, stopping criteria, and the MoE-specific dispatch
 complications that arise at inference time.
 
@@ -15,7 +15,7 @@ for dispatch; [08 §8](08-evaluation.md) for latency measurement, which is where
 1. [Why generation is different from training](#1-why-generation-is-different-from-training)
 2. [Prefill and decode: the two phases](#2-prefill-and-decode-the-two-phases)
 3. [The KV cache](#3-the-kv-cache)
-4. [KV-cache arithmetic for MoMGQE](#4-kv-cache-arithmetic-for-momgqe)
+4. [KV-cache arithmetic for MoMQGE](#4-kv-cache-arithmetic-for-momqge)
 5. [The autoregressive decode loop](#5-the-autoregressive-decode-loop)
 6. [Decoding strategies](#6-decoding-strategies)
 7. [Beam search](#7-beam-search)
@@ -25,7 +25,8 @@ for dispatch; [08 §8](08-evaluation.md) for latency measurement, which is where
 11. [Speculative decoding](#11-speculative-decoding)
 12. [What fake quantization means for inference measurements](#12-what-fake-quantization-means-for-inference-measurements)
 13. [Failure modes](#13-failure-modes)
-14. [Checklist](#14-checklist)
+14. [v2: Inference after hardening (proposed)](#14-v2-inference-after-hardening-proposed)
+15. [Checklist](#15-checklist)
 
 ---
 
@@ -61,10 +62,10 @@ decode step (1 token through a [d, d] weight):
                                                        MEMORY BANDWIDTH BOUND
 ```
 
-### 1.2 Why this matters enormously for MoMGQE
+### 1.2 Why this matters enormously for MoMQGE
 
 Decode latency is proportional to **bytes of weights read per generated token**. Quantization reduces
-exactly that. So a real packed ternary/INT8 MoMGQE should decode substantially faster than an FP16
+exactly that. So a real packed ternary/INT8 MoMQGE should decode substantially faster than an FP16
 equivalent — this is the mechanism behind RQ4.
 
 But the reference implementation uses **fake quantization**, where latent FP32 weights are resident and
@@ -82,19 +83,19 @@ will not, by themselves, demonstrate inference speedups."*
 For an MoE model, bytes-read-per-token depends on **which experts are selected**:
 
 ```
-MoMGQE, k = 2:
+MoMQGE, k = 2:
    two ternary experts selected : 2 * 98,304 packed bytes = 196,608 bytes read
    two INT8 experts selected    : 2 * 393,216 bytes       = 786,432 bytes read
    one of each                  :                          = 491,520 bytes read
 ```
 
 So **routing decisions directly determine per-token memory traffic**, with a 4x spread between the
-cheapest and most expensive case. This is a genuinely novel inference property of MoMGQE that neither
+cheapest and most expensive case. This is a genuinely novel inference property of MoMQGE that neither
 a dense model nor a uniform-precision MoE has:
 
 - In a uniform-precision MoE, all experts cost the same bytes; routing affects nothing about memory
   traffic.
-- In MoMGQE, a router that sends tokens to INT8 experts makes generation **4x more memory-hungry per
+- In MoMQGE, a router that sends tokens to INT8 experts makes generation **4x more memory-hungry per
   expert slot** than one that sends them to ternary experts.
 
 Consequences worth stating:
@@ -161,7 +162,7 @@ decode     ~ O(P) attention per step + O(1) through weights, per step   bandwidt
 For a long prompt and a short completion, prefill dominates. For a short prompt and a long completion,
 decode dominates and the per-step weight-read cost is what matters.
 
-For MoMGQE's exact-task evaluation, prompts and completions are both short (an addition problem and
+For MoMQGE's exact-task evaluation, prompts and completions are both short (an addition problem and
 its answer), so **prefill and decode are comparable**, and neither phase's optimization dominates. For
 code completion, generation may be longer and decode dominates.
 
@@ -179,7 +180,7 @@ So any latency report MUST separate:
 | Throughput | Tokens/second, aggregate across a batch |
 | End-to-end latency | TTFT + ITL × tokens generated |
 
-Reporting only end-to-end latency hides which phase a change affected. For MoMGQE the interesting
+Reporting only end-to-end latency hides which phase a change affected. For MoMQGE the interesting
 quantity is **ITL**, because that is where weight-read bytes matter most.
 
 ---
@@ -241,7 +242,7 @@ long context this can exceed the weight-read cost.
 Standard practice keeps the KV cache in FP16 or BF16. Quantizing it (INT8 or INT4) is a common
 inference optimization that halves or quarters cache memory, at some quality cost.
 
-MoMGQE's spec does not address KV-cache precision. Considerations:
+MoMQGE's spec does not address KV-cache precision. Considerations:
 
 | Option | Memory | Risk |
 |---|---|---|
@@ -260,7 +261,7 @@ incomplete ([Document 08 §7](08-evaluation.md)).
 
 ---
 
-## 4. KV-cache arithmetic for MoMGQE
+## 4. KV-cache arithmetic for MoMQGE
 
 Concrete numbers for the starter configuration: `L = 4`, `n_heads = 4`, `head_dim = 64`, `T = 256`.
 
@@ -303,11 +304,11 @@ KV cache (B=32, T=256, FP16)     :  33.6 MB   |#################################
 **At batch 32 the KV cache exceeds the entire model weight footprint.** This is a general property of
 small models at moderate batch sizes and it inverts the usual intuition that weights dominate.
 
-Implications for MoMGQE's memory story:
+Implications for MoMQGE's memory story:
 
 1. Weight quantization saves ~14 MB versus an FP16 equivalent. Real, but bounded.
 2. KV-cache size is unaffected by weight quantization — it depends on `d_model`, `n_heads`, `L`, `T`,
-   and `B`, none of which MoMGQE changes.
+   and `B`, none of which MoMQGE changes.
 3. **GQA would cut the KV cache** by the head-sharing factor and is therefore a *larger* memory lever
    than expert quantization at batched inference. But it is not in the baseline
    ([Document 01 §5.3](01-architecture-overview.md#53-common-variants-worth-knowing)).
@@ -424,7 +425,7 @@ distribution. Options:
 | Hard error | Safe; prevents meaningless output |
 | Sliding window (evict oldest cache entries) | Keeps running but the model loses the prompt; with RoPE, positions become inconsistent unless re-indexed |
 
-For MoMGQE's exact-task evaluation, prompts and completions are short, so this should not arise. For
+For MoMQGE's exact-task evaluation, prompts and completions are short, so this should not arise. For
 code completion it might. **The evaluation harness must record whether any generation hit the context
 limit**, since a truncated generation cannot be an exact match and would be scored as a failure for a
 reason unrelated to precision.
@@ -459,7 +460,7 @@ next_token = argmax(z)
 Deterministic, no sampling. Maximizes the probability of each individual step but **not** of the whole
 sequence — a locally optimal choice can foreclose a much better continuation.
 
-For MoMGQE, greedy is the right default for **exact-match evaluation**: it removes sampling variance,
+For MoMQGE, greedy is the right default for **exact-match evaluation**: it removes sampling variance,
 so differences between variants A, B, and C reflect the model rather than the RNG. Manuscript §8.2
 scores arithmetic by exact match; a stochastic decoder would make that score noisy across runs.
 
@@ -480,7 +481,7 @@ p_i = exp(z_i / T) / sum_j exp(z_j / T)
 
 `T = 0` is a convention meaning greedy, not a literal division.
 
-Temperature interacts with MoMGQE in a specific way worth noting: the model's **calibration** may
+Temperature interacts with MoMQGE in a specific way worth noting: the model's **calibration** may
 differ between variants. A ternary-heavy model may be systematically less confident (flatter logits)
 than an INT8-heavy one, in which case the same `T` produces different effective diversity. Comparing
 variants at fixed `T` is fine; comparing their *optimal* `T` is a different experiment.
@@ -539,7 +540,7 @@ well, `6` and `1` and `2`). A repetition penalty would actively suppress the cor
 **Recommendation: no repetition or presence penalties for exact-task evaluation.** If used for prose
 generation, record the settings and apply them identically across variants.
 
-### 6.8 Strategy recommendation for MoMGQE
+### 6.8 Strategy recommendation for MoMQGE
 
 | Evaluation | Strategy | Reason |
 |---|---|---|
@@ -587,7 +588,7 @@ score = (sum of log P) / (length ^ alpha)        alpha typically 0.6-0.7
 | Cost | `B_beam ×` the decode compute **and** `B_beam ×` the KV cache | 1× |
 | Best for | Short, well-defined outputs where one answer is correct | Open-ended generation |
 
-### 7.3 Is beam search right for MoMGQE's exact tasks?
+### 7.3 Is beam search right for MoMQGE's exact tasks?
 
 For arithmetic, there is exactly one correct answer. Greedy already finds it if the model is confident.
 Beam search with `B_beam = 4` would help only when the model is *nearly* right and the correct token
@@ -643,7 +644,7 @@ Extract-then-match is the standard approach for arithmetic evaluation and is the
 extraction rule must be specified precisely and applied identically to all variants — an extraction
 rule that is more forgiving for one variant's output style than another's is a subtle confound.
 
-### 8.3 Max length for MoMGQE's tasks
+### 8.3 Max length for MoMQGE's tasks
 
 ```
 arithmetic: "1234 + 5678 = 6912"     ~22 tokens with digit splitting (Document 02 §6.5)
@@ -689,7 +690,7 @@ at inference scale where it happens every step.
 
 ### 9.3 Mixed precision at inference: the hard systems problem
 
-MoMGQE's experts need **two different kernels**:
+MoMQGE's experts need **two different kernels**:
 
 | Expert type | Weight format | Natural kernel | Accumulation |
 |---|---|---|---|
@@ -725,7 +726,7 @@ the expert pool exceeds device memory, options are:
 | Prefetch by predicted hotness | Speculatively load likely experts | Needs a hotness predictor; DynaExq's approach (reference [3]) |
 | Expert parallelism | Shard experts across devices | All-to-all per layer ([Document 07 §5](07-scaling-and-parallelism.md)) |
 
-MoMGQE's premise is that ternary quantization makes "keep all resident" feasible for larger `E` than
+MoMQGE's premise is that ternary quantization makes "keep all resident" feasible for larger `E` than
 FP16 or INT8 would allow. That is a storage argument, and it is sound. But the *bandwidth* argument of
 §1.3 works against it: reading a ternary expert is cheaper than reading an INT8 expert, so the capacity
 pool is also the *fast* pool. That is a favourable property worth highlighting — the experts that are
@@ -785,7 +786,7 @@ logical positions 0..P-1  ->  block table  ->  physical block ids
 Benefits: near-zero fragmentation, memory sharing across sequences (beam search branches share the
 common prefix), and dynamic growth without reallocation.
 
-For MoMGQE at `T = 256` the cache is small enough (§4.2: 1 MB per sequence) that paging is unnecessary
+For MoMQGE at `T = 256` the cache is small enough (§4.2: 1 MB per sequence) that paging is unnecessary
 at prototype scale. It becomes relevant when context length or batch size grows.
 
 ### 10.4 Throughput vs latency
@@ -800,7 +801,7 @@ Two conflicting objectives:
 Increasing batch size raises throughput nearly linearly until memory bandwidth or capacity saturates,
 while raising per-request latency. The operating point must be stated whenever a number is reported.
 
-For MoMGQE's evaluation, **both should be measured**: single-request latency (the exact-task setting)
+For MoMQGE's evaluation, **both should be measured**: single-request latency (the exact-task setting)
 and batched throughput (the deployment setting). And both must be measured with real kernels, not fake
 quantization (§12).
 
@@ -825,17 +826,17 @@ model.
 The acceptance test preserves the target model's exact output distribution — it is not an
 approximation. Speedup depends on the draft's acceptance rate; 2–3x is typical.
 
-### 11.2 Relevance to MoMGQE
+### 11.2 Relevance to MoMQGE
 
 An interesting structural fit: **the ternary experts could serve as their own draft.**
 
 A token routed to ternary experts is cheap to compute. One could imagine a scheme where the ternary
 pool proposes and the INT8 pool verifies — a precision-based rather than size-based speculation. This
-is *not* part of the MoMGQE design and would change the semantics (the router would no longer be the
+is *not* part of the MoMQGE design and would change the semantics (the router would no longer be the
 sole arbiter), but it is a natural future direction that the architecture makes thinkable. Worth
 mentioning in the paper's future-work section rather than pursuing now.
 
-The conventional version — a separate small draft model — applies to MoMGQE unchanged, with the draft
+The conventional version — a separate small draft model — applies to MoMQGE unchanged, with the draft
 model being e.g. a dense 2-layer FP16 model. It is an inference optimization orthogonal to the research
 questions and should not be included in the primary evaluation.
 
@@ -915,7 +916,195 @@ A sentence that should appear near any systems discussion:
 
 ---
 
-## 14. Checklist
+## 14. v2: Inference after hardening (proposed)
+
+**Status: PROPOSED.** Not implemented. §1–§13 describe v1 inference, which remains the reference and
+applies unchanged to the **Baseline**. Source: [`010-update_arch.md`](010-update_arch.md).
+
+### 14.1 Only a hardened checkpoint has an inference story
+
+This is the first thing to establish, because it inverts the usual order of work.
+
+| Checkpoint | Weight representation | Deployable? |
+|---|---|---|
+| Stage 1–3 (soft) | `W_eff,e = sum_b P(b|e) Q_b(W_e)` — a dense FP tensor whose values are in **no** level set | **No.** It cannot be packed, and no kernel can execute it |
+| Stage 4 (hard) | `W_eff,e = Q_{b*(e)}(W_e)` — one real quantizer per expert | **Yes**, subject to the kernel requirements in §14.5 |
+
+A soft-phase checkpoint is a research artifact. Its forward pass computes four quantized branches per
+expert and blends them, so it is ~4x the quantization work of a hardened model *and* has no packed
+representation at all. **No inference number — not bytes, not latency, not throughput — may be
+derived from a soft-phase checkpoint**, for the same reason §12 forbids deriving them from fake
+quantization: the artifact being measured is not the artifact that would be deployed.
+
+Everything below therefore assumes a Stage-4 checkpoint.
+
+### 14.2 Per-expert byte cost at each learned precision
+
+At `393,216` weights per expert ([Document 01 §10.1](01-architecture-overview.md)), values plus scale
+metadata:
+
+| `b*(e)` | Packed values | Scales (FP32) | Bytes per expert |
+|---|---|---|---|
+| `ternary` | `393,216 * 2 / 8 = 98,304 B` | 3 (per tensor) = `12 B` | `98,316 B` |
+| `int2` | `393,216 * 2 / 8 = 98,304 B` | 1,280 (per channel) = `5,120 B` | `103,424 B` |
+| `int4` | `393,216 * 4 / 8 = 196,608 B` | 1,280 = `5,120 B` | `201,728 B` |
+| `int8` | `393,216 * 8 / 8 = 393,216 B` | 1,280 = `5,120 B` | `398,336 B` |
+
+Two observations:
+
+1. **`ternary` and `int2` have identical value bytes** (`98,304 B`) and differ only in scale
+   metadata (`12 B` vs `5,120 B` — a 5.21% overhead for `int2`). This is the storage-identity problem
+   of [Document 04 §14.7](04-mixed-precision-and-quantization.md) seen from the inference side: a
+   byte total alone cannot tell you which one the learner chose, and the two require **different
+   kernels** (§14.5).
+2. **The per-expert spread is 4.05x** (`398,336 / 98,316`), essentially the same as v1's 4x spread in
+   §1.3. What changes in v2 is not the range but *who decides which end of it each expert sits at* —
+   a learned outcome rather than a fixed index rule.
+
+### 14.3 Per-step weight reads
+
+Extending §4.5. Eight expert slots are read per decode step (`k = 2` experts x 4 layers):
+
+| Pool allocation | Expert bytes per decode step |
+|---|---|
+| all `ternary` | `8 * 98,316 = 786,528 B = 0.787 MB` |
+| all `int2` | `8 * 103,424 = 827,392 B = 0.827 MB` |
+| all `int4` | `8 * 201,728 = 1,613,824 B = 1.614 MB` |
+| all `int8` | `8 * 398,336 = 3,186,688 B = 3.187 MB` |
+
+Expert-driven spread: `3,186,688 - 786,528 = 2,400,160 B = 2.400 MB`.
+
+The shared terms, with the v2 router substituted into §4.5's table:
+
+```
+always read (shared):
+    embedding row           :   256 bytes                    (unchanged)
+    attention weights       :   4 * 256 * 256 * 1 = 262,144  x 4 layers = 1.05 MB   (unchanged)
+    router weights          :   99,978 * 2 = 199,956 bytes   x 4 layers = 0.800 MB  << v2
+                                                                              (v1 was 20 KB)
+    norm gains              :   negligible
+    LM head                 :   16,000 * 256 * 2 = 8.19 MB   <-- still DOMINATES
+```
+
+**The router change is a constant added to every decode step:**
+
+```
+v1 router : 10,240  params * 2 B =  20,480 B = 0.020 MB
+v2 router : 399,912 params * 2 B = 799,824 B = 0.800 MB
+delta                        = 779,344 B = 0.779 MB
+```
+
+Against §4.5's documented ~10.0 MB cheapest per-step total, that is **7.8%**, paid unconditionally —
+the router is dense and always active, unlike the 2-of-10 experts.
+
+| Routing case | v1 total | v2 total |
+|---|---|---|
+| Cheapest (all `ternary`) | ~10.0 MB | ~10.8 MB |
+| Most expensive (all `int8`) | ~12.4 MB | ~13.2 MB |
+
+**§4.5's headline finding survives, slightly weakened.** The FP16 LM head is 8.19 MB of ~10.8 MB —
+about **76%** of v2's per-step traffic, down from ~82% in v1. The expert-driven variation moves total
+traffic by about **±11%**, down from ±12%. So:
+
+> At the starter scale, a 39x larger router makes the expert-precision allocation *marginally less*
+> relevant to decode latency, not more. The head still dominates.
+
+This is worth stating plainly, because the intuitive expectation is the opposite: v2 adds a real
+always-on cost, so one might expect the precision story to matter more. It does not, because the cost
+lands on a term that was already negligible and the dominant term is untouched.
+
+### 14.4 §9.4's favourable property is now a learned outcome, not a guarantee
+
+§9.4 observes that in v1 "the experts that are cheap to store are also cheap to read," which it calls
+a favourable property worth highlighting. In v1 this is **guaranteed by construction**: experts 0–1
+are INT8 and 2–9 are ternary, permanently.
+
+In v2 it is **not guaranteed**. `b*(e)` is learned, so the pool can end up with high-precision experts
+carrying most of the traffic — the expensive-to-read pool becoming the hot pool. The traffic-weighted
+mean precision ([Document 08 §16.5](08-evaluation.md)) is the quantity that decides this, and it is
+not the same as the unweighted pool average:
+
+```
+unweighted pool mean      = sum_e c(b*(e)) / E
+traffic-weighted mean     = sum_e frac_e * c(b*(e))
+```
+
+A pool with one `int8` expert at 80% traffic and nine `ternary` experts at 20% has an unweighted mean
+of `2.6` bits and a traffic-weighted mean of `6.8` bits — a 2.6x understatement if only the
+unweighted figure is reported. **§9.4's favourable property becomes an empirical claim to be checked,
+not a design property to be asserted.**
+
+### 14.5 Kernels and accumulation, per width
+
+§9.3's two-kernel table extends to four rows:
+
+| `b*(e)` | Weight format | Natural kernel | Accumulation |
+|---|---|---|---|
+| `ternary` | Packed INT2 + per-tensor FP32 scale | Unpack-and-multiply or popcount (§9.3) | INT16 suffices under §9.3's stated range |
+| `int2` | Packed INT2 + per-channel FP32 scales | 4-level narrow GEMM | **INT32** — see below |
+| `int4` | Packed INT4 + per-channel FP32 scales | 4-bit GEMM | **INT32** |
+| `int8` | Packed INT8 + per-channel FP32 scales | INT8 GEMM | **INT32** ([Document 04 §12.2](04-mixed-precision-and-quantization.md#122-why-int8-matmul-needs-int32-accumulation)) |
+
+**`ternary` and `int2` MUST NOT share a kernel.** They share a 2-bit container width, which makes
+sharing look attractive, but they have different symbol sets (`{-1,0,+1}` vs `{-2,-1,0,+1}`) and
+different scale conventions (abs-mean per tensor vs abs-max-derived per channel). A single kernel
+handling both would branch per element — exactly the branching that makes packed kernels slow. The
+correct count is **four kernels**, not three.
+
+Accumulation worst case over `d = 256` terms, weights at their largest reachable magnitude and
+activations in `[-128, 127]`:
+
+```
+ternary : 256 * 1   * 128 =      32,768    fits FP16 (65,504) and is near INT16's limit
+int2    : 256 * 2   * 128 =      65,536    FP16 max = 65,504  -> OVERFLOWS by 32
+int4    : 256 * 8   * 128 =     262,144                        -> OVERFLOWS by 4.0x
+int8    : 256 * 127 * 128 =   4,161,536                        -> OVERFLOWS by 63.5x
+```
+
+The `int2` row is the dangerous one. It exceeds FP16's maximum by **32**, which is `0.05%`. An
+FP16-accumulating 2-bit kernel therefore overflows only when both the weight and the activation range
+saturate simultaneously — an intermittent, magnitude-dependent wrong answer that passes casual testing
+and fails in production. It MUST have a dedicated saturation test, not a "typical input" test.
+
+### 14.6 Measurement gates
+
+§12.1's table, extended for v2:
+
+| Quantity | Measurable? | Notes |
+|---|---|---|
+| Validation loss / perplexity (hardened) | **Yes** | §12.1, unchanged |
+| Exact-match accuracy (hardened) | **Yes** | §12.1, unchanged |
+| Routing statistics | **Yes** | §12.1, unchanged |
+| Precision distribution, precision entropy | **Yes** | [Document 08 §16.2–16.3](08-evaluation.md) |
+| Serialized packed bytes | **Yes, by computation** | §12.2 — now **allocation-dependent**, so state which `b*(e)` it reflects |
+| Theoretical bit budget | **Yes, by computation** | Both cost vectors ([Document 04 §14.7](04-mixed-precision-and-quantization.md)) |
+| Anything from a **soft-phase** checkpoint | **No** | §14.1 — not a deployable representation |
+| **Decode latency** | **No** | §12.1, unchanged |
+| **Throughput** | **No** | §12.1, unchanged |
+| **Peak runtime resident memory** | **No — and misleading** | §12.1, unchanged |
+
+### 14.7 What may not be claimed
+
+Extends §12.3. A v2 results document MUST NOT:
+
+1. Report latency, throughput, or runtime memory from the fake-quant implementation (unchanged, §12.1).
+2. Report **any** inference quantity from a soft-phase checkpoint (§14.1).
+3. Report a single "model size" for a v2 run without stating the learned allocation it reflects — size
+   is an outcome, not a constant (§14.2).
+4. Report a byte total as evidence of the learned precision allocation, since `ternary` and `int2` are
+   storage-identical (§14.2).
+5. Claim §9.4's "cheap to store is cheap to read" property for v2 without measuring the
+   traffic-weighted mean precision (§14.4).
+6. Claim that v2 reduces per-step traffic relative to v1. It does not: the router adds a constant
+   `0.779 MB` to every step (§14.3). The v2 claim is about **precision allocation under a budget**, not
+   about absolute traffic.
+
+---
+
+## 15. Checklist
+
+Items marked **[v2]** apply to the proposed MoMQGE-LP variant only. The v1 Baseline MUST satisfy the
+unmarked items and MUST NOT be modified to satisfy the **[v2]** ones.
 
 **Cache and loop**
 
@@ -959,3 +1148,27 @@ A sentence that should appear near any systems discussion:
 - [ ] `serialized_packed_bytes`, `qat_resident_bytes`, and `inference_resident_bytes` distinguished by
       name in every report.
 - [ ] The §12.3 disclosure sentence included wherever systems results are discussed.
+
+**v2 inference after hardening [v2]**
+
+- [ ] **[v2]** Every inference quantity derived from a **Stage-4 hardened** checkpoint. No number from
+      a soft-phase checkpoint.
+- [ ] **[v2]** Each expert operates at exactly one learned precision `b*(e)`; verified against the
+      checkpoint's stored hard selection.
+- [ ] **[v2]** Per-expert byte cost reported for the **actual** allocation, not a hypothetical one.
+- [ ] **[v2]** The learned allocation reported **by name**, because `ternary` and `int2` are
+      storage-identical in bytes.
+- [ ] **[v2]** Router row in the per-step byte table updated: `0.800 MB`, not v1's `20 KB`.
+- [ ] **[v2]** It is stated that the router adds a constant `0.779 MB` to every decode step, and that
+      v2 does **not** reduce per-step traffic relative to v1.
+- [ ] **[v2]** The LM head's share of per-step traffic recomputed for v2 (~76%, down from ~82%).
+- [ ] **[v2]** Traffic-weighted mean precision reported alongside the unweighted pool mean; §9.4's
+      "cheap to store is cheap to read" property checked rather than assumed.
+- [ ] **[v2]** Four kernels identified as the production requirement, not three. `ternary` and `int2`
+      do **not** share a kernel despite sharing a 2-bit container width.
+- [ ] **[v2]** INT32 accumulation for `int2`, `int4`, and `int8`; a dedicated saturation test for the
+      `int2` case (`256 * 2 * 128 = 65,536 > 65,504`).
+- [ ] **[v2]** Serialized packed bytes labelled with the allocation they reflect, since size is a
+      learned outcome in v2 rather than an architectural constant.
+- [ ] **[v2]** No claim that v2 reduces absolute per-step traffic. The v2 claim is precision allocation
+      under a budget.

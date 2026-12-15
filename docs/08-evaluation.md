@@ -1,6 +1,6 @@
 # 08 — Evaluation
 
-How to measure whether MoMGQE's hypotheses hold. Every metric in manuscript §8.2, expanded into an
+How to measure whether MoMQGE's hypotheses hold. Every metric in manuscript §8.2, expanded into an
 operational protocol: what is computed, on what data, with what settings, and how the result is
 reported. Ends with the pre-registered success criterion and the threats to validity.
 
@@ -28,7 +28,8 @@ for what may and may not be measured.
 13. [Safety and behavioural evaluation](#13-safety-and-behavioural-evaluation)
 14. [Threats to validity](#14-threats-to-validity)
 15. [The results-report template](#15-the-results-report-template)
-16. [Checklist](#16-checklist)
+16. [v2: Learnable-precision evaluation (proposed)](#16-v2-learnable-precision-evaluation-proposed)
+17. [Checklist](#17-checklist)
 
 ---
 
@@ -77,7 +78,7 @@ research questions. Section 5 exists to make the distinction possible.
 ### 2.1 Validation loss
 
 The primary general-quality metric. Computed exactly as the training loss but on held-out data, with no
-gradient, no dropout (MoMGQE has none), and identical packing.
+gradient, no dropout (MoMQGE has none), and identical packing.
 
 ```
 L_val = mean over all validation tokens of  CE(logits_t, target_t)
@@ -87,10 +88,10 @@ Requirements:
 
 - **Teacher-forced.** No generation. The model sees the true prefix and predicts the next token.
 - **FP32 accumulation** over the `V`-way cross-entropy
-  ([Document 04 §5.2](04-mixed-precision-and-quantization.md#52-momgqes-explicit-precision-map)).
+  ([Document 04 §5.2](04-mixed-precision-and-quantization.md#52-momqges-explicit-precision-map)).
 - **The MoE balance loss is NOT included.** `L_val` must be pure cross-entropy, or it is not comparable
   across variants with different `E`
-  ([Document 03 §5.4](03-training-pipeline.md#54-the-total-momgqe-objective)).
+  ([Document 03 §5.4](03-training-pipeline.md#54-the-total-momqge-objective)).
 - **Masked positions excluded** from the mean, and the denominator is the true unmasked token count.
 - **The entire validation set**, not a subset. At prototype scale the full pass is cheap, and
   subsampling adds variance for no benefit.
@@ -109,8 +110,8 @@ Two traps:
 
 1. **Perplexity is not comparable across tokenizers.** A tokenizer that produces fewer tokens per
    sentence will show lower perplexity on the same text, because each token carries more information.
-   Since MoMGQE holds the tokenizer fixed across variants (§10.3 of Document 03), internal comparisons
-   are valid — but comparing MoMGQE's perplexity to a published number from a different tokenizer is
+   Since MoMQGE holds the tokenizer fixed across variants (§10.3 of Document 03), internal comparisons
+   are valid — but comparing MoMQGE's perplexity to a published number from a different tokenizer is
    meaningless. **Never do it.**
 
    The normalization that makes cross-tokenizer comparison possible is **bits per byte**:
@@ -188,7 +189,7 @@ A precise task specification must fix:
 | Leading zeros | Forbidden | Otherwise the answer is not canonical |
 | Template | `"<a> + <b> = <c>"` | Fixed surface form |
 | Prompt form | `"1234 + 5678 = "` with the model completing | Completion, not question-answering |
-| Generation settings | Greedy, `max_new_tokens = 32`, no penalties | Determinism ([Document 06 §6.8](06-inference-and-decoding.md#68-strategy-recommendation-for-momgqe)) |
+| Generation settings | Greedy, `max_new_tokens = 32`, no penalties | Determinism ([Document 06 §6.8](06-inference-and-decoding.md#68-strategy-recommendation-for-momqge)) |
 | Scoring | Extract digits after `=`, compare exactly | Rubric fixed **before** runs |
 
 ### 3.2 Difficulty stratification
@@ -222,7 +223,7 @@ Three levels of held-out-ness, in increasing strength:
 **Report all three separately.** An L1-only result is close to meaningless for the hypothesis; L2 and
 L3 are where a precision advantage would actually show up, if it exists.
 
-There is a specific reason L2 matters for MoMGQE: multi-digit addition with carries is a **procedural**
+There is a specific reason L2 matters for MoMQGE: multi-digit addition with carries is a **procedural**
 task whose difficulty is roughly uniform across operand magnitude. If a model memorizes the training
 range and fails outside it, that is a capacity failure, not a precision failure. If it generalizes
 across magnitude but fails when carries increase, that is a computation failure — which is what INT8
@@ -350,7 +351,7 @@ Include a sample of the code generator's output in the tokenizer training corpus
 ## 5. Routing evaluation — testing H2
 
 This is the measurement that distinguishes "the design works as intended" from "the design works for an
-unintended reason" (§1.3). It is the most MoMGQE-specific section of the evaluation and the one most
+unintended reason" (§1.3). It is the most MoMQGE-specific section of the evaluation and the one most
 likely to be under-implemented.
 
 ### 5.1 The null hypothesis and the null value
@@ -490,7 +491,7 @@ Manuscript §7.4: "Run at least three random seeds for every principal variant."
 Operationalized:
 
 ```
-variants : A (all-ternary), B (all-4-bit), C (MoMGQE mixed)
+variants : A (all-ternary), B (all-4-bit), C (MoMQGE mixed)
 seeds    : {0, 1, 2} minimum; {0..4} recommended (§2.3)
 
 runs = 3 variants x 3 seeds = 9 minimum, 15 recommended
@@ -628,7 +629,7 @@ Every memory number in the paper must state its convention. A sentence form that
 > accounting at `log2(3) = 1.585` bits per ternary symbol, the corresponding counts are ≈18 and ≈7,
 > and variant C's budget (28.68 units) exceeds A's (28.53) by 0.5% and B's (28.0) by 2.4%.
 
-Recommendation from [Document 04 §9.3](04-mixed-precision-and-quantization.md#93-computing-the-three-budgets-for-momgqe):
+Recommendation from [Document 04 §9.3](04-mixed-precision-and-quantization.md#93-computing-the-three-budgets-for-momqge):
 **use physical INT2 accounting as the primary convention**, because the budgets match exactly there,
 and report theoretical accounting as a sensitivity check.
 
@@ -654,7 +655,7 @@ speedups."
 
 **Therefore: if no packed kernel exists, no latency result is reported.** Not a caveat, not a
 preliminary number — no number. The fake-quant reference is *slower than FP16* by construction
-([Document 06 §1.2](06-inference-and-decoding.md#12-why-this-matters-enormously-for-momgqe)), and
+([Document 06 §1.2](06-inference-and-decoding.md#12-why-this-matters-enormously-for-momqge)), and
 reporting it as a latency result would be actively misleading.
 
 What *can* be reported without kernels:
@@ -841,7 +842,7 @@ Three ablations not in the manuscript that the preceding documents motivate:
 |---|---|---|
 | **LM head precision** (FP16 vs INT8) | The head is the largest unquantized tensor and 80%+ of decode byte traffic at starter scale | [Document 04 §10.5](04-mixed-precision-and-quantization.md#105-lm-head-fp16), [Document 06 §4.5](06-inference-and-decoding.md#45-active-weight-reads-per-decode-step) |
 | **Dense matched-active-parameter baseline** | At 25M parameters, does MoE help at all versus a dense FFN of matched active size? Preempts a fundamental objection | [Document 05 §12](05-mixture-of-experts.md#12-ablations-and-what-each-would-show) |
-| **Task-marker diagnostic** | Separates "the router cannot learn the mapping" from "the signal is too weak to find" | [Document 02 §11.2](02-tokenization-and-embeddings.md#112-should-momgqe-use-explicit-task-markers) |
+| **Task-marker diagnostic** | Separates "the router cannot learn the mapping" from "the signal is too weak to find" | [Document 02 §11.2](02-tokenization-and-embeddings.md#112-should-momqge-use-explicit-task-markers) |
 
 The dense baseline is the most important of the three. Without it, a reviewer can fairly ask whether
 the entire MoE framing is doing any work at this scale. One extra variant, and it preempts the
@@ -860,7 +861,7 @@ starter scale.
 
 ### 11.1 The capability floor problem
 
-MoMGQE's starter configuration is `L = 4`, `d = 256`, ~25M parameters, trained on ~1B tokens of
+MoMQGE's starter configuration is `L = 4`, `d = 256`, ~25M parameters, trained on ~1B tokens of
 simple text. Standard LLM benchmarks are designed for models 100–10,000x larger.
 
 | Benchmark | What it measures | Usable at ~25M params? |
@@ -920,7 +921,7 @@ rather than fixed once.
 
 ### 12.1 Is it warranted?
 
-For MoMGQE's hypotheses, **mostly no**:
+For MoMQGE's hypotheses, **mostly no**:
 
 | Hypothesis | Human evaluation useful? |
 |---|---|
@@ -963,7 +964,7 @@ reviewer requests it, the protocol above is the minimum defensible version.
 
 ### 13.1 Applicability
 
-MoMGQE's manuscript does not discuss safety. At ~25M parameters trained on TinyStories and synthetic
+MoMQGE's manuscript does not discuss safety. At ~25M parameters trained on TinyStories and synthetic
 arithmetic, the model has **no meaningful capacity for harmful generation** — it cannot produce
 coherent instructions for anything, dangerous or otherwise. A full safety evaluation would be
 performance art.
@@ -984,7 +985,7 @@ operational.
 
 ### 13.3 What would become applicable at scale
 
-If MoMGQE scales per [Document 07 §13](07-scaling-and-parallelism.md#13-the-momgqe-scale-up-path) and
+If MoMQGE scales per [Document 07 §13](07-scaling-and-parallelism.md#13-the-momqge-scale-up-path) and
 trains on web text:
 
 - Standard toxicity and bias benchmarks.
@@ -1112,7 +1113,299 @@ regardless of the accuracy numbers.
 
 ---
 
-## 16. Checklist
+## 16. v2: Learnable-precision evaluation (proposed)
+
+**Status: PROPOSED.** Not implemented. §1–§15 describe the v1 evaluation protocol, which remains the
+reference and applies unchanged to the **Baseline**. Source:
+[`010-update_arch.md`](010-update_arch.md).
+
+### 16.1 The v2 dashboard
+
+The proposal's evaluation dashboard, with each metric mapped to the section that defines it. Every
+item MUST be recorded **at every checkpoint**, not only at the end.
+
+| Metric | What it tells us | Defined in |
+|---|---|---|
+| Validation perplexity | Language quality | §2.2 |
+| Expert utilization | Balance of use | §5, [Document 05 §9](05-mixture-of-experts.md) |
+| **Precision distribution** | The learned choices | [§16.2](#162-precision-distribution) |
+| Router entropy | Routing concentration | §5.4 |
+| **Precision entropy** | How decided the precision choice is | [§16.3](#163-precision-entropy) |
+| Gradient norm / expert | Gradient reach | [Document 03 §11.1](03-training-pipeline.md) |
+| **Actual model size** | Storage cost | [§16.6](#166-extended-memory-accounting) |
+| Tokens/sec | Execution speed | §8 (gated; see §16.6) |
+| Peak VRAM | Training cost | §7.1 number 4 |
+
+Two of these are genuinely new (`Precision distribution`, `Precision entropy`); one is an existing
+metric that acquires a new failure mode in v2 (`Expert utilization`, see §16.5); and one
+(`Actual model size`) must be redefined because "size" is no longer a fixed property of the
+architecture.
+
+### 16.2 Precision distribution
+
+**Report the learned allocation by name, per expert, per layer.** A table of the form:
+
+```
+layer 0:  e0=ternary  e1=int8   e2=ternary  e3=int4  ...  e9=ternary
+layer 1:  ...
+```
+
+This is not optional formatting. As established in
+[Document 04 §14.7](04-mixed-precision-and-quantization.md), `ternary` and `int2` are
+**storage-identical** — both pack to 2 bits per weight. A byte total alone therefore cannot
+distinguish an all-`ternary` pool from an all-`int2` pool, even though they differ by `0.415` bits per
+weight under theoretical accounting and use different quantizer operators. Any v2 report that gives
+only bytes has discarded the primary result.
+
+Also report, per expert: the full `P(b|e)` vector, not only the argmax. A distribution of
+`[0.34, 0.33, 0.17, 0.16]` and one of `[0.95, 0.02, 0.02, 0.01]` both show `ternary` as the choice and
+mean very different things about whether Stage 4's hard selection is safe.
+
+### 16.3 Precision entropy
+
+```
+H_e = -sum_b P(b|e) log P(b|e)        over the 4 precision choices
+```
+
+| Quantity | Maximum | Notes |
+|---|---|---|
+| Precision entropy `H_e` | `ln 4 = 1.386` | Over `{ternary, int2, int4, int8}` |
+| Router entropy | `ln 10 = 2.303` | Over the 10 experts (§5.4) |
+
+**These two MUST NOT be plotted on the same axis or compared numerically.** They are entropies over
+different random variables with different support sizes. The proposal's dashboard lists both, and
+nothing in it suggests they are comparable — but a shared "entropy" axis in a figure would invite
+exactly that error.
+
+Interpretation:
+
+| `H_e` | Meaning |
+|---|---|
+| `≈ 1.386` | Uniform. The controller has not decided. Expected during Stage 1 and early Stage 2 |
+| Low, decreasing over Stage 3 | The controller is committing. This is the intended trajectory |
+| `≈ 0` early in Stage 3 | **Precision saturation** — the precision LR is too high relative to the temperature ([Document 03 §14.6](03-training-pipeline.md)) |
+| `≈ 0` with every expert at `int8` | **Precision collapse** — the failure the proposal names as risk 1 |
+
+The last two rows are the reason entropy must be logged **from the first step of Stage 3**: a collapse
+that happens in the first few hundred steps is invisible in an end-of-training value.
+
+### 16.4 Router entropy
+
+§5.4's definition and interpretation are unchanged. One v2-specific addition: the router entropy
+baseline is **not** the same as v1's. A linear router at standard initialization is close to uniform;
+an MLP router with two GELU layers is not ([Document 05 §13.9](05-mixture-of-experts.md)). So
+"router entropy starts near `ln 10`" is a v1 expectation, not a v2 one. Report the step-0 value for
+both Baseline and E1 rather than assuming they match.
+
+### 16.5 Expert utilization, jointly with precision
+
+In v1, `frac_e` answers "is this expert used?" In v2 that is no longer sufficient: an expert can be
+heavily used *and* cheap, or heavily used *and* expensive, and the two have opposite implications for
+the budget. **Report a joint table, not two separate ones:**
+
+| Expert | `frac_e` | `b*(e)` | Physical bits | Contribution to pool budget |
+|---|---|---|---|---|
+| 0 | | | | |
+| ... | | | | |
+| 9 | | | | |
+| **Total** | 1.0 | — | — | |
+
+A useful derived quantity is the **traffic-weighted mean precision**:
+
+```
+mean_bits_traffic = sum_e frac_e * c_physical(b*(e))
+```
+
+which is the number that actually determines decode-step weight traffic, and is *not* the same as the
+unweighted pool average `sum_e c(b*(e)) / E`. Under v1 these coincide only because the two INT8
+experts and eight ternary experts are fixed by index. In v2 they can diverge sharply: a pool with one
+`int8` expert carrying 80% of traffic and nine `ternary` experts carrying 20% has an unweighted mean
+of `(8 + 18) / 10 = 2.6` bits but a traffic-weighted mean of `0.8 * 8 + 0.2 * 2 = 6.8` bits. Reporting
+only the unweighted mean would understate the cost by 2.6x.
+
+### 16.6 Extended memory accounting
+
+§7's five numbers are unchanged and MUST all still be reported. v2 adds **two non-expert terms** that
+do not exist in v1, plus a redefinition of the expert term.
+
+**New term 1 — the MLP router.** Derived in [Document 01 §13.4](01-architecture-overview.md):
+
+```
+v1 router : 10,240  params * 2 B =  20,480 B = 0.020 MB
+v2 router : 399,912 params * 2 B = 799,824 B = 0.800 MB
+delta                        = 779,344 B = 0.779 MB
+```
+
+Against the v1 serialized total (~19.9 MB) and cheapest per-step traffic (~10.0 MB):
+
+```
+779,344 / 19,900,000 = 3.9%    of serialized model size
+779,344 / 10,047,000 = 7.8%    of cheapest per-step weight traffic
+```
+
+The router row in §7.2's breakdown table MUST be updated for v2 runs. §7.2's existing note — that
+variant A's router is larger than C's because `E` differs — generalizes: **v2's router is 39x v1's**,
+which is far larger than any `E`-driven difference in the v1 matrix.
+
+**New term 2 — the precision controller.** `E * 4 = 40` parameters, FP32, `160 B` under the per-model
+reading ([Document 01 §13.6](01-architecture-overview.md) D1). Negligible in bytes; it MUST still
+appear, because a component that is omitted from the accounting is a component that cannot be audited.
+
+**Redefined term — expert bytes.** In v1 the expert-pool bytes are fixed by architecture. In v2 they
+are a *learned outcome*, so the memory report MUST state which allocation it is reporting and whether
+that allocation is soft-phase or hard-selected. Per-expert bytes, for the 8 expert slots read per
+decode step (`k = 2` experts x 4 layers):
+
+| Pool allocation | Bytes per expert | Bytes per decode step (8 slots) |
+|---|---|---|
+| all `ternary` | `98,304 + 12 = 98,316` | `786,528 B = 0.787 MB` |
+| all `int2` | `98,304 + 5,120 = 103,424` | `827,392 B = 0.827 MB` |
+| all `int4` | `196,608 + 5,120 = 201,728` | `1,613,824 B = 1.614 MB` |
+| all `int8` | `393,216 + 5,120 = 398,336` | `3,186,688 B = 3.187 MB` |
+
+Two consequences worth stating plainly:
+
+1. **The router delta is a constant; the expert spread is unchanged.** `0.779 MB` is added to every
+   decode step regardless of what is learned, while the expert-driven range stays
+   `3,186,688 - 786,528 = 2,400,160 B = 2.400 MB`. Because the constant is added to a fixed spread,
+   the spread *as a fraction of total* shrinks (from ~23.9% to ~22.2% of the cheapest per-step total).
+   A v2 model therefore looks marginally *less* precision-sensitive in relative terms while being
+   absolutely more expensive at every step.
+2. **The FP16 LM head still dominates.** At 8.192 MB it is ~75.7% of the cheapest v2 per-step total
+   (vs ~81.5% in v1). The expert pool — the thing v2 is about — remains a minority of the model. §7.2's
+   "report the expert share of total" requirement is unchanged and still uncomfortable.
+
+**Gating is unchanged.** §8.1's rule stands: **no latency, throughput, or deployed-memory number may
+be reported from the fake-quant implementation**, and the soft-mixture forward pass is not an
+executable quantized representation either. Tokens/sec and peak VRAM in the v2 dashboard are
+*training-time* quantities and MUST be labelled as such.
+
+### 16.7 The precision-budget constraint
+
+The constraint v2 is built to satisfy, in reporting form:
+
+```
+c_theoretical = [ 1.585, 2, 4, 8 ]        c_physical = [ 2, 2, 4, 8 ]
+                     ternary int2 int4 int8
+
+B_e           = sum_b P(b|e) * c_b                      # expected cost for expert e
+pool_budget   = sum_e u_e * B_e
+L_budget      = ( pool_budget - B_target )^2
+```
+
+Every v2 memory and budget number MUST state:
+
+1. **Which cost vector** was used — theoretical or physical. The v1 convention (physical INT2 primary,
+   theoretical secondary) is unchanged; v2 simply has four entries instead of two.
+2. **Which `u_e` reading** was used — per-slot (`frac_e`) or pool inventory (`1`). This is decision D5
+   and it changes `L_budget` by ~60x at initialization
+   ([Document 03 §14.5](03-training-pipeline.md)).
+3. **The `B_target` value and its units.**
+4. **Whether the budget is soft-phase or hard-selected.**
+
+Reference budgets at `E = 10`, from [Document 04 §14.7](04-mixed-precision-and-quantization.md):
+
+| Allocation | Theoretical | Physical |
+|---|---|---|
+| v1 Baseline (8 `ternary` + 2 `int8`) | 28.68 | 32 |
+| all `ternary` | 15.85 | 20 |
+| all `int2` | 20.00 | 20 |
+| all `int4` | 40.00 | 40 |
+| all `int8` | 80.00 | 80 |
+
+The v1 Baseline row is the anchor: v2 can be initialized to reproduce it exactly and then deviate
+under the budget loss. **A v2 run whose final pool budget exceeds the Baseline's is not a
+precision-reduction result**, regardless of what its perplexity says.
+
+### 16.8 The soft-to-hard gap protocol
+
+This is the measurement that decides whether a v2 result is real. The proposal names it as risk 4 and
+states the gate: "we do not consider the experiment successful until we re-evaluate the model after
+Hard Selection using actual quantization."
+
+Three evaluations are required, on the same validation set, with the same settings:
+
+```
+A  soft-phase      : W_eff,e = sum_b P(b|e) Q_b(W_e)      (Stage 3 checkpoint)
+B  hard-selected   : W_eff,e = Q_{b*(e)}(W_e)             (Stage 4, no fine-tune)
+C  hard + fine-tune: same as B, after the Stage-4 fine-tune
+
+gap      = L_val(B) - L_val(A)
+recovery = L_val(B) - L_val(C)
+```
+
+| Observation | Interpretation |
+|---|---|
+| `gap` small, `recovery` small | The soft phase was honest. **The only clean success** |
+| `gap` large, `recovery` small | The soft mixture was carrying the quality. **The result is an artifact** — this is the failure the proposal warns about |
+| `gap` large, `recovery` large | The soft phase found a good allocation that needed re-adaptation. Legitimate, but the deployed model is C, not A — report C |
+| `gap` negative | Hard selection is *better* than the mixture. Possible (the mixture is a compromise), but it should be treated as suspicious and checked for a bug in the mixture implementation |
+
+**Report B and C, never A, as the model's quality.** A is a research diagnostic. Reporting A as the
+result is the single most likely way for a v2 claim to be wrong.
+
+### 16.9 The pre-registered v2 criteria
+
+The proposal's central test, verbatim:
+
+> Does MoMQGE-LP achieve validation quality close to the INT8 Baseline, with a lower average precision?
+
+Decomposed, in the style of §9.1:
+
+```
+V1 (quality non-inferiority):
+    |L_val(v2 hard) - L_val(Baseline)|  <=  spread of the Baseline across seeds
+    evaluated on B or C from §16.8, NEVER on A
+
+V2 (precision reduction):
+    traffic-weighted mean physical bits (v2, hard)  <  Baseline's 32/10 = 3.200 bits per slot
+    AND the reduction exceeds the seed-level spread
+
+V3 (soft-to-hard closure):
+    gap = L_val(B) - L_val(A)  <=  spread of the Baseline across seeds
+
+V2 SUPPORTED  <=>  V1 AND V2 AND V3
+```
+
+**The "INT8 Baseline" does not exist in either run matrix.** This is a blocking gap. The v1 matrix
+has variants A (all-ternary), B (all-4-bit) and C (2 INT8 + 8 ternary); the v2 matrix has Baseline and
+E1–E4. None of them is an all-INT8 expert pool. An all-INT8 pool at `E = 10` would cost `80` physical
+bit-units against the Baseline's `32` — **2.5x the budget**, so it cannot be a matched comparison.
+Two resolutions, and one must be chosen before runs:
+
+1. **Add an all-INT8 reference run, explicitly labelled as not budget-matched.** It answers "how much
+   quality does the precision budget cost?" but not "is v2 efficient?".
+2. **Restate the criterion against the v1 Baseline (variant C).** This is budget-matched and is what
+   the v2 matrix is designed for. The phrasing becomes "close to the *mixed-precision* Baseline, at
+   lower average precision."
+
+Resolution 2 is recommended, because it keeps the comparison inside a single matched budget. Whichever
+is chosen MUST be pre-registered.
+
+### 16.10 New threats to validity
+
+The five risks the proposal names, plus five it does not, each with its measurement consequence.
+
+| Threat | Mechanism | Measurement consequence | Mitigation |
+|---|---|---|---|
+| **Precision collapse** *(proposal risk 1)* | Every expert selects `int8` | V2 fails by construction; the pool budget rises to 80 units | `L_budget`; temperature schedule; report the budget, not just perplexity |
+| **Expert collapse** *(proposal risk 2)* | The router uses one expert | v2 degenerates to a single-expert model | `L_bal`, unchanged from v1; `frac_e` telemetry |
+| **Gradient starvation** *(proposal risk 3)* | Experts receive no gradient | Weak representations; a negative result for the wrong reason | Stage-1 exploration (decision D7); per-expert gradient norms |
+| **Soft-to-hard gap** *(proposal risk 4)* | Soft-phase quality does not survive hard selection | **A positive v2 result that is an artifact** | The §16.8 protocol; report B/C, never A |
+| **Fake-quantization illusion** *(proposal risk 5)* | Claiming memory savings while master weights are FP32 | The headline claim is unsupported | §8.1 gating; state that neither fake quant nor the soft mixture saves memory |
+| **Budget-reading ambiguity** *(new)* | `u_e` per-slot vs pool differ by ~60x | `L_budget` values are incomparable across runs | Decision D5 recorded in the manifest |
+| **Router-change confound** *(new)* | E1 changes the router, the INT8 operator, and the z-loss at once | E1 vs Baseline measures three things; the whole matrix becomes uninterpretable | Decisions D4 and `lambda_z`; enumerate every adjacent-row difference |
+| **Token-budget mismatch** *(new)* | v2's 10K steps is 8.2% of the v1 budget | Baseline and v2 are not comparable at all | [Document 03 §14.3](03-training-pipeline.md); match budgets or label explicitly |
+| **Ternary/int2 storage identity** *(new)* | Both pack to 2 bits | A byte-only report cannot distinguish the learned allocation | §16.2; report by name per expert |
+| **Precision-LR saturation** *(new)* | `lr = 5e-3` x 5,000 steps saturates the softmax | Silent collapse early in Stage 3 | Log `H_e` from the first step of Stage 3; tune LR and temperature together |
+| **Missing INT8 baseline** *(new)* | The stated success test references a run that does not exist | The headline criterion cannot be evaluated | §16.9; add the run or restate the criterion |
+
+---
+
+## 17. Checklist
+
+Items marked **[v2]** apply to the proposed MoMQGE-LP evaluation only. The v1 Baseline MUST satisfy the
+unmarked items and MUST NOT be modified to satisfy the **[v2]** ones.
 
 **Pre-registration (before any primary run)**
 
@@ -1178,3 +1471,34 @@ regardless of the accuracy numbers.
 - [ ] The §9.4 decision-table cell identified explicitly.
 - [ ] Limitations stated, including the capability floor and scale-transfer bounds.
 - [ ] The statement that no standard capability benchmark is usable at this scale is included (§11.2).
+
+**v2 learnable-precision evaluation [v2]**
+
+- [ ] **[v2]** Precision distribution reported **by name, per expert, per layer**, plus the full
+      `P(b|e)` vector — not only the argmax, and never only a byte total.
+- [ ] **[v2]** Precision entropy logged **from the first step of Stage 3** and plotted over training.
+- [ ] **[v2]** Precision entropy (`ln 4 = 1.386`) and router entropy (`ln 10 = 2.303`) plotted on
+      **separate axes**, never compared numerically.
+- [ ] **[v2]** Step-0 router entropy logged for both Baseline and E1; the MLP router does not start
+      near-uniform.
+- [ ] **[v2]** Joint utilization-and-precision table reported (§16.5), including the traffic-weighted
+      mean precision, which is not the unweighted pool average.
+- [ ] **[v2]** The router row in §7.2's breakdown table updated for v2: `0.800 MB` vs v1's `0.020 MB`.
+- [ ] **[v2]** Precision-controller parameters (`40`, `160 B`) present in the accounting.
+- [ ] **[v2]** Expert bytes reported for the actual learned allocation, with soft-phase vs
+      hard-selected stated.
+- [ ] **[v2]** Every budget number states its cost vector (theoretical or physical), its `u_e` reading,
+      its `B_target`, and its units.
+- [ ] **[v2]** The final pool budget compared against the Baseline's `28.68` / `32`. A v2 run above
+      the Baseline's budget is not a precision-reduction result.
+- [ ] **[v2]** The §16.8 three-evaluation protocol run: A (soft), B (hard), C (hard + fine-tune), with
+      `gap` and `recovery` both reported.
+- [ ] **[v2]** **B or C reported as the model's quality — never A.**
+- [ ] **[v2]** The §16.9 "INT8 Baseline" gap resolved before runs: either an all-INT8 reference run is
+      added and labelled not-budget-matched, or the criterion is restated against the v1 Baseline.
+- [ ] **[v2]** V1, V2, and V3 each evaluated with their numbers, and the verdict stated.
+- [ ] **[v2]** All eleven §16.10 threats checked, with which applied and how.
+- [ ] **[v2]** It is stated plainly that neither fake quantization nor the soft mixture yields any
+      memory or speed benefit.
+- [ ] **[v2]** Tokens/sec and peak VRAM labelled as **training-time** quantities, not inference
+      measurements.

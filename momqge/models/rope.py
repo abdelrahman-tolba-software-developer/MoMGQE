@@ -1,4 +1,4 @@
-"""Rotary position embedding for MoMGQE attention (docs/01 §7.5, §9).
+"""Rotary position embedding for MoMQGE attention (docs/01 §7.5, §9).
 
 The manuscript does not fix a positional encoding (docs/01 §7.5); the reference design
 recommends RoPE and pins it in ``default.yaml`` (``model.positional_encoding: rope``,

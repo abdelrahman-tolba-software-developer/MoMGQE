@@ -1,4 +1,4 @@
-"""Sequence packing and dataset-artifact I/O for MoMGQE (docs/03 §3).
+"""Sequence packing and dataset-artifact I/O for MoMQGE (docs/03 §3).
 
 The recommended strategy is concatenate-and-chunk: join every tokenized document into one
 flat stream with an ``<eos>`` separator, then cut NON-OVERLAPPING windows of ``T + 1``

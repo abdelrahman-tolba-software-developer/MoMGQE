@@ -1,4 +1,4 @@
-"""Device selection, autocast policy, and memory instrumentation for MoMGQE.
+"""Device selection, autocast policy, and memory instrumentation for MoMQGE.
 
 The reference design trains in FP16 with dynamic loss scaling (docs/04 §4), so the two
 places where a device assumption silently corrupts numerics are guarded here:

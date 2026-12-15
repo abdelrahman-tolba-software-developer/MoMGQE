@@ -1,4 +1,4 @@
-"""The MoMGQE decoder-only Transformer and its configuration-driven builder (docs/01 §3, §9).
+"""The MoMQGE decoder-only Transformer and its configuration-driven builder (docs/01 §3, §9).
 
 One block is the pre-norm residual pair of docs/01 §3.4:
 
@@ -10,7 +10,7 @@ RMSNorm -> untied FP16 LM head (docs/01 §9). Tying is structurally impossible h
 the embedding is INT8 and the head is FP16 (``model.tie_word_embeddings`` is rejected by the
 schema).
 
-:func:`build_model` is the single place that reads a :class:`~momgqe.config.schema.RunConfig`
+:func:`build_model` is the single place that reads a :class:`~momqge.config.schema.RunConfig`
 and turns every documented field into a concrete layer argument, so the model definition and
 the configuration contract stay in one readable mapping.
 """
@@ -22,14 +22,14 @@ from typing import Dict, Optional, Tuple
 import torch
 from torch import Tensor, nn
 
-from momgqe.config.schema import RunConfig
-from momgqe.models.attention import CausalSelfAttention
-from momgqe.models.moe import MoELayer
-from momgqe.models.norm import RMSNorm
-from momgqe.models.rope import RoPE
-from momgqe.quantization.layers import QuantEmbedding
+from momqge.config.schema import RunConfig
+from momqge.models.attention import CausalSelfAttention
+from momqge.models.moe import MoELayer
+from momqge.models.norm import RMSNorm
+from momqge.models.rope import RoPE
+from momqge.quantization.layers import QuantEmbedding
 
-__all__ = ["MoMGQE", "TransformerBlock", "build_model"]
+__all__ = ["MoMQGE", "TransformerBlock", "build_model"]
 
 
 class TransformerBlock(nn.Module):
@@ -99,7 +99,7 @@ class TransformerBlock(nn.Module):
         return h + moe_out
 
 
-class MoMGQE(nn.Module):
+class MoMQGE(nn.Module):
     """Mixed-precision Mixture-of-Experts language model.
 
     Shapes: ``input_ids`` ``[B, T]`` (long) -> ``logits`` ``[B, T, V]``.
@@ -226,8 +226,8 @@ class MoMGQE(nn.Module):
         return metrics
 
 
-def build_model(cfg: RunConfig) -> MoMGQE:
-    """Construct a :class:`MoMGQE` from a resolved run configuration.
+def build_model(cfg: RunConfig) -> MoMQGE:
+    """Construct a :class:`MoMQGE` from a resolved run configuration.
 
     This is the mapping from every documented config field to the concrete layer arguments;
     it reads ``cfg.model``, ``cfg.moe`` and ``cfg.quantization`` and nothing else, so the
@@ -277,7 +277,7 @@ def build_model(cfg: RunConfig) -> MoMGQE:
         },
     }
 
-    return MoMGQE(
+    return MoMQGE(
         vocab_size=model_cfg.vocab_size,
         context_length=model_cfg.context_length,
         d_model=model_cfg.d_model,

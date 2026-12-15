@@ -1,13 +1,13 @@
-"""Configuration package for MoMGQE.
+"""Configuration package for MoMQGE.
 
 Re-exports the schema dataclasses, the variant resolver, and the YAML loader so that
-callers can depend on :mod:`momgqe.config` without knowing the module layout.
+callers can depend on :mod:`momqge.config` without knowing the module layout.
 """
 
 from __future__ import annotations
 
-from momgqe.config.loader import apply_overrides, config_from_dict, load_config, save_config
-from momgqe.config.schema import (
+from momqge.config.loader import apply_overrides, config_from_dict, load_config, save_config
+from momqge.config.schema import (
     AmpDtype,
     DataConfig,
     LossScalingConfig,

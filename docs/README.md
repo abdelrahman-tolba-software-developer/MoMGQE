@@ -1,17 +1,18 @@
-# MoMGQE Documentation Set
+# MoMQGE Documentation Set
 
-Companion documentation for the **MoMGQE** research design: a mixed-precision Mixture-of-Experts
-language model in which a small pool of INT8 routed experts coexists with a larger pool of ternary
-(1.58-bit) routed experts under a single global FP16 top-2 router.
+Companion documentation for the **MoMQGE** (*Mixture of Mixed-Quantized Gated Experts*) research
+design: a mixed-precision Mixture-of-Experts language model in which a small pool of INT8 routed
+experts coexists with a larger pool of ternary (1.58-bit) routed experts under a single global FP16
+top-2 router.
 
 Source documents this set explains:
 
 | File | Role |
 |---|---|
 | [`mixed_precision_moe_design.md`](../mixed_precision_moe_design.md) | Working design notes / spec |
-| `MoMGQE_scientific_paper.pdf` / `.docx` | Research design manuscript (architecture + experimental protocol) |
+| `MoMQGE_scientific_paper.pdf` / `.docx` | Research design manuscript (architecture + experimental protocol) |
 
-> **Status caveat, carried through every page in this set.** MoMGQE is a *proposed* architecture and
+> **Status caveat, carried through every page in this set.** MoMQGE is a *proposed* architecture and
 > evaluation protocol. No benchmark numbers are claimed anywhere in the manuscript, and none are
 > claimed here. Wherever a document discusses expected behaviour, it is framed as a hypothesis to be
 > tested, not a result. Any statement of the form "X improves Y" is a *pre-registered prediction*
@@ -21,7 +22,7 @@ Source documents this set explains:
 
 ## 1. What this documentation set is for
 
-The manuscript specifies *what* MoMGQE is. This documentation set explains *how every component of
+The manuscript specifies *what* MoMQGE is. This documentation set explains *how every component of
 an LLM implementation of that shape works*, from the ground up: attention arithmetic, tokenizer
 choices, the training loop, quantization mechanics, routing, decoding, distributed execution, and
 evaluation. It is written for three audiences at once:
@@ -38,7 +39,7 @@ Progression within each document is deliberately **beginner → intermediate →
 Section 1-2   Intuition and vocabulary, no formulas
 Section 3-5   Precise math, shapes, and data flow
 Section 6-8   Numerical analysis, failure modes, edge cases
-Section 9+    MoMGQE-specific decisions, open questions, checklist
+Section 9+    MoMQGE-specific decisions, open questions, checklist
 ```
 
 ## 2. Document index
@@ -51,18 +52,18 @@ Section 9+    MoMGQE-specific decisions, open questions, checklist
 | 03 | [Training Pipeline](03-training-pipeline.md) | Corpus preparation, tokenization and packing, sequence construction, batching, causal LM objective, cross-entropy from logits, label smoothing, AdamW, warmup + cosine schedule, gradient clipping, QAT master-weight loop, checkpointing, logging |
 | 04 | [Mixed Precision & Quantization](04-mixed-precision-and-quantization.md) | FP32/TF32/FP16/BF16/FP8 formats and their exponent/mantissa budgets, dynamic loss scaling, autocast policy, quantization fundamentals (scale/zero-point, symmetric vs asymmetric, per-tensor vs per-channel vs per-token), fake quantization, straight-through estimator, ternary abs-mean quantizer, INT8 weight+activation quantizers, bit accounting (1.585 vs INT2 packing) |
 | 05 | [Mixture of Experts](05-mixture-of-experts.md) | Conditional computation, dense-vs-sparse FFN, router architectures, softmax + top-k selection, gate renormalization, load-balancing auxiliary loss, capacity factors and token dropping, expert collapse, dispatch strategies (loop / gather / grouped GEMM / all-to-all), precise-group starvation |
-| 06 | [Inference & Decoding](06-inference-and-decoding.md) | Prefill vs decode, the autoregressive loop, KV-cache layout and sizing, cache arithmetic for MoMGQE's shape, greedy / temperature / top-k / top-p / min-p / repetition penalty, beam search, speculative decoding, stopping criteria, batched serving and continuous batching |
-| 07 | [Scaling & Parallelism](07-scaling-and-parallelism.md) | Memory model of training (params, grads, optimizer states, activations), data parallelism, ZeRO/FSDP stages, tensor parallelism, pipeline parallelism and bubbles, **expert parallelism** and all-to-all cost, sequence/context parallelism, 3D/4D composition, communication volume, scaling laws and the MoMGQE scale-up path |
+| 06 | [Inference & Decoding](06-inference-and-decoding.md) | Prefill vs decode, the autoregressive loop, KV-cache layout and sizing, cache arithmetic for MoMQGE's shape, greedy / temperature / top-k / top-p / min-p / repetition penalty, beam search, speculative decoding, stopping criteria, batched serving and continuous batching |
+| 07 | [Scaling & Parallelism](07-scaling-and-parallelism.md) | Memory model of training (params, grads, optimizer states, activations), data parallelism, ZeRO/FSDP stages, tensor parallelism, pipeline parallelism and bubbles, **expert parallelism** and all-to-all cost, sequence/context parallelism, 3D/4D composition, communication volume, scaling laws and the MoMQGE scale-up path |
 | 08 | [Evaluation](08-evaluation.md) | Validation loss and perplexity (and its pitfalls), exact-match evaluation for arithmetic and code, held-out template construction and leakage control, routing telemetry, memory accounting protocol, latency/throughput measurement, benchmark suites, human evaluation, safety and refusal metrics, the pre-registered success criterion |
 | 09 | [Glossary & References](09-glossary-and-references.md) | Alphabetical terminology, symbol table, notation conventions, cited related work |
 
 ### Suggested reading orders
 
 - **New to LLMs:** 01 → 02 → 03 → 04 → 05 → 06 → 08 → 07.
-- **Implementing MoMGQE now:** 00 → 04 → 05 → 01 → 03 → 08, then 06 and 07 when scaling.
+- **Implementing MoMQGE now:** 00 → 04 → 05 → 01 → 03 → 08, then 06 and 07 when scaling.
 - **Reviewing the science:** 05 → 08 → 04 (bit-accounting sections) → 07 (systems threats).
 
-## 3. The MoMGQE reference configuration
+## 3. The MoMQGE reference configuration
 
 Every document refers back to this single configuration. It is reproduced from Appendix A of the
 manuscript so that numbers in the docs can be checked against the spec without opening the PDF.
@@ -173,7 +174,7 @@ the manuscript. `ternary` means the symbol set `{-1, 0, +1}` multiplied by a sin
 The manuscript insists on separating these, and so do these docs. **Never mix them in one number.**
 
 1. **Theoretical / information-rate accounting.** A ternary symbol carries `log2(3) ≈ 1.585` bits.
-   MoMGQE's per-layer expert budget under this convention is `2*8 + 8*1.585 = 28.68` bit-units per
+   MoMQGE's per-layer expert budget under this convention is `2*8 + 8*1.585 = 28.68` bit-units per
    weight element. Comparable all-ternary inventory: ≈18 experts. Comparable all-4-bit: ≈7 experts.
 2. **Physical / packed accounting.** A common fixed-width container stores each ternary symbol in
    **2 bits** (INT2). Under this convention the budget is `2*8 + 8*2 = 32` units, matched by **16**

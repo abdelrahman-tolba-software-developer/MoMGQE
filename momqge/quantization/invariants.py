@@ -1,4 +1,4 @@
-"""Runtime invariants for the MoMGQE fake quantizers (A1-A5 of ``docs/04`` §8.5).
+"""Runtime invariants for the MoMQGE fake quantizers (A1-A5 of ``docs/04`` §8.5).
 
 Every function here is designed to be called **inside the training loop**, not only at construction
 time: ``docs/04`` §8.5 singles out A1 -- *"the implementation must test this invariant directly
@@ -297,7 +297,7 @@ def assert_int8_full_range(
     weights are identically zero has a scale pinned at the epsilon floor and cannot satisfy this:
     such a channel is a genuine violation and MUST be reported rather than silently skipped, which
     is why a deliberately zeroed row (for example the ``padding_idx`` row of
-    :class:`~momgqe.quantization.layers.QuantEmbedding`) MUST be sliced out before the call.
+    :class:`~momqge.quantization.layers.QuantEmbedding`) MUST be sliced out before the call.
 
     Args:
         w_hat: Dequantized INT8 weight, shape ``[out, in]``.

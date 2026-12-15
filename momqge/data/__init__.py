@@ -1,15 +1,15 @@
-"""Tokenization, packing, and dataset contracts for MoMGQE.
+"""Tokenization, packing, and dataset contracts for MoMQGE.
 
 This package exposes the tokenizer contract of ``docs/02`` §13-§14 and the packing/dataset
 contract of ``docs/03`` §3-§4. The two tokenizer backends
-(:class:`~momgqe.data.tokenizer.SentencePieceTokenizer` and the pure-Python
-:class:`~momgqe.data.tokenizer.ByteLevelBPETokenizer` fallback) satisfy the same
-:class:`~momgqe.data.tokenizer.Tokenizer` protocol, so the model and the data pipeline are
+(:class:`~momqge.data.tokenizer.SentencePieceTokenizer` and the pure-Python
+:class:`~momqge.data.tokenizer.ByteLevelBPETokenizer` fallback) satisfy the same
+:class:`~momqge.data.tokenizer.Tokenizer` protocol, so the model and the data pipeline are
 written against the protocol rather than a concrete class.
 
 ``packing`` and ``build`` are torch-free (numpy/stdlib only), so they import eagerly.
-:class:`~momgqe.data.dataset.PackedDataset` pulls in ``torch`` and is therefore re-exported
-LAZILY via PEP 562 ``__getattr__``: ``import momgqe.data`` stays cheap until you actually use
+:class:`~momqge.data.dataset.PackedDataset` pulls in ``torch`` and is therefore re-exported
+LAZILY via PEP 562 ``__getattr__``: ``import momqge.data`` stays cheap until you actually use
 the torch-backed dataset.
 """
 
@@ -17,8 +17,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from momgqe.data.build import build_dataset, discover_documents, iter_tokenized
-from momgqe.data.packing import (
+from momqge.data.build import build_dataset, discover_documents, iter_tokenized
+from momqge.data.packing import (
     load_token_array,
     make_windows,
     pack_documents,
@@ -27,7 +27,7 @@ from momgqe.data.packing import (
     split_documents,
     write_meta,
 )
-from momgqe.data.tokenizer import (
+from momqge.data.tokenizer import (
     BOS_TOKEN,
     DIGIT_CHARS,
     EOS_TOKEN,
@@ -64,7 +64,7 @@ __all__ = [
     "write_meta",
 ]
 
-_LAZY_TORCH = {"PackedDataset": "momgqe.data.dataset"}
+_LAZY_TORCH = {"PackedDataset": "momqge.data.dataset"}
 
 
 def __getattr__(name: str) -> Any:

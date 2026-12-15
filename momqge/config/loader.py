@@ -1,11 +1,11 @@
-"""Configuration loading, overriding, and persistence for MoMGQE.
+"""Configuration loading, overriding, and persistence for MoMQGE.
 
 Three entry points cover the whole lifecycle of a run configuration:
 
 * :func:`load_config` reads a YAML file (or the bundled ``default.yaml``) and applies
   dotted ``key.subkey=value`` overrides;
 * :func:`apply_overrides` applies the same override syntax to an existing
-  :class:`~momgqe.config.schema.RunConfig`;
+  :class:`~momqge.config.schema.RunConfig`;
 * :func:`save_config` writes the **fully resolved** config back out, because docs/03
   §11.2 requires every field — not just the overrides — in a checkpoint.
 
@@ -24,7 +24,7 @@ from typing import Any
 
 import yaml
 
-from momgqe.config.schema import (
+from momqge.config.schema import (
     RunConfig,
     _build_dataclass,
     _field_map,
@@ -46,10 +46,10 @@ def _read_default_config_text() -> str:
     """Return the text of the bundled ``default.yaml``.
 
     Returns:
-        The YAML text shipped inside the ``momgqe.config`` package.
+        The YAML text shipped inside the ``momqge.config`` package.
     """
     try:
-        resource = resources.files("momgqe.config").joinpath(_DEFAULT_CONFIG_NAME)
+        resource = resources.files("momqge.config").joinpath(_DEFAULT_CONFIG_NAME)
         return str(resource.read_text(encoding="utf-8"))
     except (AttributeError, ModuleNotFoundError, TypeError):
         return Path(__file__).with_name(_DEFAULT_CONFIG_NAME).read_text(encoding="utf-8")

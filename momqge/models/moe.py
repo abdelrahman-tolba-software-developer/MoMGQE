@@ -1,6 +1,6 @@
-"""The MoMGQE mixture-of-experts sublayer (docs/05 §5, §8).
+"""The MoMQGE mixture-of-experts sublayer (docs/05 §5, §8).
 
-A layer owns one :class:`~momgqe.models.router.TopKRouter` and the full expert inventory:
+A layer owns one :class:`~momqge.models.router.TopKRouter` and the full expert inventory:
 ``moe.precise_experts`` INT8 experts (indices ``0 .. precise_experts-1``) followed by
 ``moe.ternary_experts`` ternary experts. The router chooses ``moe.top_k`` experts per token
 globally across BOTH pools.
@@ -28,8 +28,8 @@ from typing import Dict, Tuple
 import torch
 from torch import Tensor, nn
 
-from momgqe.models.experts import SwiGLUExpert
-from momgqe.models.router import TopKRouter
+from momqge.models.experts import SwiGLUExpert
+from momqge.models.router import TopKRouter
 
 __all__ = ["MoELayer"]
 

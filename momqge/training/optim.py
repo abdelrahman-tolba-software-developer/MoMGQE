@@ -1,4 +1,4 @@
-"""AdamW construction and parameter-group policy for MoMGQE (docs/03 §6).
+"""AdamW construction and parameter-group policy for MoMQGE (docs/03 §6).
 
 The optimizer updates the FP32 *latent* master weights and never the quantized value, and
 its moments are FP32 (docs/03 §6.4). Fake quantization is a forward-pass phenomenon only,
@@ -22,9 +22,9 @@ from typing import Dict, Iterator, List, Set
 import torch
 from torch import nn
 
-from momgqe.config.schema import OptimConfig
-from momgqe.models.router import TopKRouter
-from momgqe.quantization.layers import QuantEmbedding
+from momqge.config.schema import OptimConfig
+from momqge.models.router import TopKRouter
+from momqge.quantization.layers import QuantEmbedding
 
 __all__ = ["build_adamw", "param_groups"]
 
@@ -35,7 +35,7 @@ def param_groups(
     """Split ``model`` parameters into the three decay groups.
 
     Args:
-        model: The MoMGQE model.
+        model: The MoMQGE model.
         optim_cfg: Provides ``weight_decay`` and ``router_weight_decay``.
 
     Returns:
@@ -74,7 +74,7 @@ def build_adamw(model: nn.Module, optim_cfg: OptimConfig) -> torch.optim.Optimiz
     """Construct an AdamW optimizer over the decay-grouped FP32 master weights.
 
     Args:
-        model: The MoMGQE model.
+        model: The MoMQGE model.
         optim_cfg: Optimizer hyperparameters from ``training.optim``.
 
     Returns:
@@ -120,7 +120,7 @@ def _embedding_param_ids(model: nn.Module) -> Set[int]:
 
     Returns:
         A set of ``id(param)`` for the ``weight`` of each
-        :class:`~momgqe.quantization.layers.QuantEmbedding` and :class:`torch.nn.Embedding`.
+        :class:`~momqge.quantization.layers.QuantEmbedding` and :class:`torch.nn.Embedding`.
     """
     ids: Set[int] = set()
     for module in model.modules():
@@ -138,7 +138,7 @@ def _router_param_ids(model: nn.Module) -> Set[int]:
 
     Returns:
         A set of ``id(param)`` for the ``gate`` weight of each
-        :class:`~momgqe.models.router.TopKRouter`.
+        :class:`~momqge.models.router.TopKRouter`.
     """
     ids: Set[int] = set()
     for module in model.modules():

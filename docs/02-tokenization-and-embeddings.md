@@ -1,7 +1,7 @@
 # 02 — Tokenization & Embeddings
 
 How text becomes integers, how integers become vectors, and why the tokenizer choice is a
-**first-order architectural decision** for MoMGQE rather than a preprocessing detail.
+**first-order architectural decision** for MoMQGE rather than a preprocessing detail.
 
 **Prerequisites:** [Document 01 §1](01-architecture-overview.md#1-what-a-language-model-actually-computes).
 **Related:** [01 §9.1](01-architecture-overview.md#91-why-the-lm-head-is-untied) (untied head),
@@ -17,10 +17,10 @@ How text becomes integers, how integers become vectors, and why the tokenizer ch
 3. [Byte-Pair Encoding (BPE)](#3-byte-pair-encoding-bpe)
 4. [WordPiece and Unigram LM tokenizers](#4-wordpiece-and-unigram-lm-tokenizers)
 5. [SentencePiece: the wrapper, not the algorithm](#5-sentencepiece-the-wrapper-not-the-algorithm)
-6. [Tokenizer properties that matter for MoMGQE](#6-tokenizer-properties-that-matter-for-momgqe)
+6. [Tokenizer properties that matter for MoMQGE](#6-tokenizer-properties-that-matter-for-momqge)
 7. [Vocabulary sizing: the arithmetic](#7-vocabulary-sizing-the-arithmetic)
 8. [Embedding layers](#8-embedding-layers)
-9. [INT8 embedding quantization in MoMGQE](#9-int8-embedding-quantization-in-momgqe)
+9. [INT8 embedding quantization in MoMQGE](#9-int8-embedding-quantization-in-momqge)
 10. [The output head and weight tying](#10-the-output-head-and-weight-tying)
 11. [Special tokens, BOS/EOS, and chat templates](#11-special-tokens-boseos-and-chat-templates)
 12. [Failure modes](#12-failure-modes)
@@ -43,7 +43,7 @@ one into the other, and the conversion determines three things at once:
 3. **What the model can represent exactly.** If digits are merged into multi-digit tokens, the model
    never sees individual digits and cannot easily learn place-value arithmetic.
 
-Point 3 is why tokenization is load-bearing for MoMGQE specifically. The entire hypothesis H1 is
+Point 3 is why tokenization is load-bearing for MoMQGE specifically. The entire hypothesis H1 is
 about **exact-task accuracy on multi-digit addition**. Whether that task is even *learnable* depends
 on how numbers are tokenized. Section 6 develops this.
 
@@ -55,7 +55,7 @@ on how numbers are tokenized. Section 6 develops this.
 | **Character-level** | Single characters | Tiny (~100–300) | Sequences become 5–10x longer; each token carries almost no semantic content; attention budget wasted on spelling |
 | **Subword** | Frequent morphemes / word pieces | Moderate (8k–128k) | Balances both: no OOV in principle, compact sequences, meaningful units |
 
-**Every modern LLM uses subword tokenization.** MoMGQE's specified 8k–32k vocabulary range places it
+**Every modern LLM uses subword tokenization.** MoMQGE's specified 8k–32k vocabulary range places it
 firmly in subword territory.
 
 ### 1.3 Byte-level: the OOV escape hatch
@@ -85,7 +85,7 @@ Axis 3: VOCAB SIZE        8k ... 32k ... 128k ... 500k
 Axis 4: NORMALIZATION     none | NFKC | lowercase | whitespace-collapse | digitsplit
 ```
 
-Axis 4 is the most overlooked and the most consequential for MoMGQE. **Normalization happens before
+Axis 4 is the most overlooked and the most consequential for MoMQGE. **Normalization happens before
 merging**, so it determines what merges are even possible. A tokenizer that lowercases cannot
 distinguish "US" from "us". A tokenizer that applies NFKC will convert `½` to `1⁄2` and full-width
 digits to ASCII digits.
@@ -247,7 +247,7 @@ characters. WordPiece also uses the `##` prefix to mark non-initial subwords (`p
 
 For a from-scratch research prototype, **byte-level BPE is the pragmatic default**: simplest to
 train, simplest to reason about, best-understood failure modes, and matches the tokenizer family most
-LLM checkpoints use (relevant if MoMGQE later up-cycles a dense teacher, per manuscript §7.3).
+LLM checkpoints use (relevant if MoMQGE later up-cycles a dense teacher, per manuscript §7.3).
 
 ---
 
@@ -268,7 +268,7 @@ A frequent confusion. **SentencePiece is a library**, not a tokenization algorit
 2. **Both algorithms.** You choose `--model_type=bpe` or `--model_type=unigram`.
 
 3. **Embeddability.** The trained model is a single self-contained protobuf file, loadable without
-   the original training corpus. This matters enormously for reproducibility — a MoMGQE run config
+   the original training corpus. This matters enormously for reproducibility — a MoMQGE run config
    can reference one file hash and be exactly reproducible.
 
 Why the space-as-token design matters for exact tasks: it means leading whitespace is *explicit* in
@@ -277,7 +277,7 @@ discards or normalizes it; SentencePiece preserves it.
 
 ---
 
-## 6. Tokenizer properties that matter for MoMGQE
+## 6. Tokenizer properties that matter for MoMQGE
 
 This is the most important section of this document. The manuscript specifies an exact-task mixture
 of **multi-digit addition** and **simple code examples** (§7.2), and evaluates by **exact match**
@@ -470,7 +470,7 @@ Embeddings are typically initialized with a smaller standard deviation than inte
 stream, and pre-norm architectures accumulate magnitude with depth. Starting the stream at a
 controlled scale keeps the first RMSNorm meaningful.
 
-For MoMGQE, an additional consideration: the **INT8 per-row quantizer** computes `s_row = max(|Emb_row|) / 127`.
+For MoMQGE, an additional consideration: the **INT8 per-row quantizer** computes `s_row = max(|Emb_row|) / 127`.
 If a row is initialized with an extreme outlier, that row's scale inflates and all other entries in
 the row lose resolution. A heavy-tailed initialization (e.g. Student-t) would be a poor choice here.
 Gaussian or truncated-Gaussian initialization keeps per-row max values predictable.
@@ -485,7 +485,7 @@ still fine. This is not a constraint at starter scale, but it becomes one if `V`
 
 ---
 
-## 9. INT8 embedding quantization in MoMGQE
+## 9. INT8 embedding quantization in MoMQGE
 
 The spec (§4 table, §5.2) states: *"Token embedding — INT8 weights; per-row fake quantization at
 lookup; embedding is not tied to the output head."*
@@ -580,7 +580,7 @@ sequence dimension to avoid holding all logits at once.
 
 Sharing `W_head = Emb` is common in LLMs. Rationale: both map between token identity and semantic
 space, so the learned representation is arguably the same object. Saves `V * d` parameters — at
-`V = 32k`, `d = 256`, that is 8.2M parameters, a third of MoMGQE's total.
+`V = 32k`, `d = 256`, that is 8.2M parameters, a third of MoMQGE's total.
 
 Arguments **against** tying, in general:
 
@@ -591,7 +591,7 @@ Arguments **against** tying, in general:
 - Empirically, at large scale, untied heads often win slightly; at small scale with limited data,
   tying acts as a regularizer and often wins.
 
-### 10.3 Why MoMGQE cannot tie
+### 10.3 Why MoMQGE cannot tie
 
 The decisive reason is precision, and it is structural rather than empirical:
 
@@ -608,13 +608,13 @@ A tied matrix would need one representation. The options and their costs:
 | Keep the embedding FP16 | Forfeits ~4 MB of savings — comparable to the whole ternary pool. Undercuts the memory motivation |
 | Keep two copies (untied) | Costs `V * d` extra parameters but preserves both precision assignments |
 
-MoMGQE chooses the third. **This is a defensible design decision and should be defended explicitly in
+MoMQGE chooses the third. **This is a defensible design decision and should be defended explicitly in
 the paper**, because a reviewer will notice the parameter cost. The defence: the precision map is the
 contribution, and tying would break it.
 
 ### 10.4 The confound to control
 
-Untied heads mean MoMGQE's non-expert memory is larger than a tied equivalent. Since baselines A and
+Untied heads mean MoMQGE's non-expert memory is larger than a tied equivalent. Since baselines A and
 B share the same embedding/head structure, the *comparison* is fair as long as **all three variants
 make the identical tying decision and use the identical `V`**. If variant A used a tied head and
 variant C did not, the memory matching would be invalid. Add this to the variant-construction
@@ -633,7 +633,7 @@ training when logits are near-uniform and the loss is `log(V) ≈ 9.68`.
 
 ### 11.1 The standard set
 
-| Token | Purpose | MoMGQE relevance |
+| Token | Purpose | MoMQGE relevance |
 |---|---|---|
 | `<pad>` | Fill short sequences to a common length | Only needed if not packing sequences; id usually 0 |
 | `<bos>` | Begin of sequence | Signals the model to start generating |
@@ -644,7 +644,7 @@ training when logits are near-uniform and the loss is `log(V) ≈ 9.68`.
 These occupy reserved ids and are **never produced by the merge algorithm** — they are added to the
 vocabulary explicitly and excluded from tokenization of raw text.
 
-### 11.2 Should MoMGQE use explicit task markers?
+### 11.2 Should MoMQGE use explicit task markers?
 
 The exact-task mixture contains general language, arithmetic, and code. A tempting design is to
 prefix each example with a task token:

@@ -1,4 +1,4 @@
-"""Configuration schema for the MoMGQE reference implementation.
+"""Configuration schema for the MoMQGE reference implementation.
 
 Every hyperparameter the reference implementation reads lives here, so that a run is
 fully described by a single :class:`RunConfig` instance. docs/03 §11.2 requires the
@@ -24,7 +24,7 @@ from collections.abc import Mapping
 from dataclasses import MISSING, Field, dataclass, field, fields, is_dataclass, replace
 from typing import Any, Literal, TypeVar, get_args
 
-from momgqe.utils.logging import get_logger
+from momqge.utils.logging import get_logger
 
 __all__ = [
     "AmpDtype",
@@ -640,7 +640,7 @@ class DataConfig:
 
     corpus: Literal["tinystories", "wikitext103", "custom"] = "tinystories"
     raw_corpus_path: str = "artifacts/raw"
-    tokenizer_path: str = "artifacts/tokenizer/momgqe_bpe.model"
+    tokenizer_path: str = "artifacts/tokenizer/momqge_bpe.model"
     train_tokens_path: str = "artifacts/data/train_tokens.uint16.bin"
     val_tokens_path: str = "artifacts/data/val_tokens.uint16.bin"
     test_tokens_path: str = "artifacts/data/test_tokens.uint16.bin"
@@ -694,11 +694,11 @@ class RunConfig:
     """The complete, resolved description of one training run.
 
     ``variant`` selects the expert inventory compared in the manuscript's memory-matched
-    experiment: A = all-ternary, B = all-4-bit, C = MoMGQE mixed (docs/04 §9.3). Use
+    experiment: A = all-ternary, B = all-4-bit, C = MoMQGE mixed (docs/04 §9.3). Use
     :func:`resolve_variant` to apply the inventory that matches ``variant``.
     """
 
-    run_id: str = "momgqe-dev"
+    run_id: str = "momqge-dev"
     variant: Variant = "C"
     seed: int = 0
     model: ModelConfig = field(default_factory=ModelConfig)
@@ -711,8 +711,8 @@ class RunConfig:
         """Return the fully resolved config as nested, JSON-serialisable primitives.
 
         Tuples become lists so that the result survives ``json.dumps`` and a YAML round
-        trip through :func:`momgqe.config.loader.save_config` /
-        :func:`momgqe.config.loader.load_config`.
+        trip through :func:`momqge.config.loader.save_config` /
+        :func:`momqge.config.loader.load_config`.
 
         Returns:
             Every field of every section, keyed by field name.
@@ -777,7 +777,7 @@ def resolve_variant(cfg: RunConfig) -> RunConfig:
     Bit accounting is PHYSICAL INT2 (2 bits per ternary symbol) as the primary convention
     (docs/04 §9.3, docs/08 §7.3); information-theoretic accounting is a secondary
     sensitivity check.
-      C (MoMGQE) : 2 INT8 experts + 8 ternary experts  -> 2*8 + 8*2 = 32 bit-units
+      C (MoMQGE) : 2 INT8 experts + 8 ternary experts  -> 2*8 + 8*2 = 32 bit-units
       A          : 16 ternary experts                   -> 16*2  = 32 bit-units
       B          : 8 four-bit experts                   -> 8*4   = 32 bit-units
     Under information-theoretic accounting the counts would be ~18 (A) and ~7 (B) against

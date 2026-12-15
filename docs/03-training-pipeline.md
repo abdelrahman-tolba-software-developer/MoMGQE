@@ -1,6 +1,6 @@
 # 03 — Training Pipeline
 
-From a directory of raw text to a trained MoMGQE checkpoint: corpus preparation, sequence
+From a directory of raw text to a trained MoMQGE checkpoint: corpus preparation, sequence
 construction, the causal language-modeling objective, AdamW, learning-rate scheduling, and the
 quantization-aware training loop that ties it all together.
 
@@ -26,7 +26,8 @@ load-balancing loss that joins the objective in §5.4.
 11. [Logging, checkpointing, and reproducibility](#11-logging-checkpointing-and-reproducibility)
 12. [Hyperparameter budget for the starter scale](#12-hyperparameter-budget-for-the-starter-scale)
 13. [Failure modes](#13-failure-modes)
-14. [Checklist](#14-checklist)
+14. [v2: Four-stage training schedule (proposed)](#14-v2-four-stage-training-schedule-proposed)
+15. [Checklist](#15-checklist)
 
 ---
 
@@ -267,7 +268,7 @@ where `B` is the batch size in sequences and `T = 256`. Inside the model these a
 
 This is a persistent source of confusion and of irreproducible comparisons.
 
-| Term | Definition | MoMGQE relevance |
+| Term | Definition | MoMQGE relevance |
 |---|---|---|
 | **Micro-batch** | Sequences per forward pass on one device | Limited by activation memory |
 | **Global batch** | Sequences per optimizer step across all devices and gradient-accumulation steps | Determines gradient noise, which determines the required learning rate |
@@ -372,7 +373,7 @@ Dividing by `B*T` when some positions are masked systematically **under-weights*
 padding, making the effective learning rate depend on batch composition. Divide by the true token
 count. This matters for the exact-task corpus if it is padded (§3.3).
 
-### 5.4 The total MoMGQE objective
+### 5.4 The total MoMQGE objective
 
 Combining the language-modeling loss with the MoE auxiliary term from manuscript §6.1:
 
@@ -400,7 +401,7 @@ Full derivation, behaviour, and the starvation analysis in
   pressure when `E = 10` versus `E = 16`. Either tune `lambda_balance` per variant (and disclose it),
   or use an `E`-normalized form and justify the deviation from the spec.
 
-### 5.5 Label smoothing — should MoMGQE use it?
+### 5.5 Label smoothing — should MoMQGE use it?
 
 Label smoothing replaces the one-hot target with `(1 - alpha) * onehot + alpha / V`:
 
@@ -408,7 +409,7 @@ Label smoothing replaces the one-hot target with `(1 - alpha) * onehot + alpha /
 L_smooth = (1 - alpha) * CE(z, y) + alpha * mean_i(-log_softmax(z)_i)
 ```
 
-| Effect | Relevance to MoMGQE |
+| Effect | Relevance to MoMQGE |
 |---|---|
 | Reduces overconfidence, improves calibration | Neutral for exact-match accuracy |
 | Raises the reported cross-entropy (loss is no longer comparable to unsmoothed runs) | **Harmful for the experiment** — perplexity comparisons across variants become ambiguous unless smoothing is identical everywhere |
@@ -459,7 +460,7 @@ theta_t = theta_{t-1} - lr * m_hat / (sqrt(v_hat) + eps)
 Default hyperparameters: `beta1 = 0.9`, `beta2 = 0.95`–`0.999`, `eps = 1e-8`.
 
 **Why `beta2 = 0.95` is common in LLMs rather than 0.999:** the second-moment estimate adapts faster,
-which helps when gradient magnitudes shift abruptly — as they do at warmup end and, in MoMGQE's case,
+which helps when gradient magnitudes shift abruptly — as they do at warmup end and, in MoMQGE's case,
 potentially when the router's expert preferences reorganize.
 
 Bias correction matters most in the first few hundred steps. Without it, `m_hat` and `v_hat` start at
@@ -481,7 +482,7 @@ opposite of the intent. AdamW decouples it:
 theta_t = theta_{t-1} - lr * ( m_hat / (sqrt(v_hat) + eps)  +  lambda * theta_{t-1} )
 ```
 
-Now decay is uniform and independent of gradient scale. **MoMGQE specifies AdamW** (§7.1).
+Now decay is uniform and independent of gradient scale. **MoMQGE specifies AdamW** (§7.1).
 
 Typical `lambda` for LMs: `0.1` (or `0.01`–`0.1`). Parameter groups:
 
@@ -489,7 +490,7 @@ Typical `lambda` for LMs: `0.1` (or `0.01`–`0.1`). Parameter groups:
 |---|---|---|
 | All 2D weight matrices (attention, expert, router, head) | `0.1` | Standard |
 | All norm gains (`gamma`) | **0.0** | Decaying a norm gain fights the normalization itself |
-| Biases | **0.0** | Few parameters; decay serves no purpose (MoMGQE has none anyway) |
+| Biases | **0.0** | Few parameters; decay serves no purpose (MoMQGE has none anyway) |
 | **Embedding table** | **0.0** | Sparse updates mean rare rows are decayed every step without ever receiving gradient — they shrink toward zero ([Document 02 §8.2](02-tokenization-and-embeddings.md)) |
 | Router weight | `0.1` (or 0.0 as an ablation) | Decay on the router shrinks logits toward uniform, which interacts with the balance loss; worth an ablation |
 
@@ -534,7 +535,7 @@ optimizer state — trivial at this scale, but it scales linearly and matters at
 ### 6.5 Ternary-specific optimization concerns
 
 Ternary quantization (`{-1, 0, +1}` × abs-mean scale) has a much coarser grid than INT8. Practical
-consequences documented in the BitNet line of work and relevant to MoMGQE's ternary pool:
+consequences documented in the BitNet line of work and relevant to MoMQGE's ternary pool:
 
 | Concern | Mechanism | Common mitigation |
 |---|---|---|
@@ -596,7 +597,7 @@ with `min_lr` conventionally `0.1 * max_lr` (some implementations decay to exact
 
 ### 7.3 Choosing the parameters
 
-| Parameter | Typical value | Notes for MoMGQE |
+| Parameter | Typical value | Notes for MoMQGE |
 |---|---|---|
 | `warmup_steps` | 1–5% of total steps, or 500–2000 steps | At prototype scale with few total steps, use a *step count* (e.g. 200–500), not a percentage — 2% of 5,000 steps is 100, which may be too short for ternary |
 | `max_lr` | 3e-4 to 1e-3 for small models | **Must be swept per precision variant** (§6.5). Ternary variants may prefer a different value than INT8 variants |
@@ -666,7 +667,7 @@ accumulation loop clips partial gradients and changes the effective bound.
 
 ### 8.4 Other stability measures
 
-| Measure | Purpose | MoMGQE relevance |
+| Measure | Purpose | MoMQGE relevance |
 |---|---|---|
 | `eps` in RMSNorm inside the sqrt | Prevent division by zero | Specified |
 | FP32 accumulation for norms and CE | Range and precision | Specified / recommended |
@@ -725,7 +726,7 @@ The spec is explicit that fake quantization provides **no memory compression and
 ```
 
 Steps 2–4 are elementwise work over the entire weight tensor **every forward pass**, and the latent
-FP32 weight remains resident. So a fake-quant MoMGQE run uses *more* memory and *more* compute than
+FP32 weight remains resident. So a fake-quant MoMQGE run uses *more* memory and *more* compute than
 an equivalent FP16 model, not less. This is expected and must be stated whenever any result is
 reported. It is a **quality measurement apparatus**, not a deployment.
 
@@ -790,7 +791,7 @@ replicating the FFN weights and adding a router.
 | Expert differentiation | Replicated experts are **identical at init**, so the router has no basis to prefer any. Symmetry breaking comes from the router init and from stochastic gradient noise. This can take many steps, and experts can remain near-duplicates |
 | Precision conversion | Converting FP16 teacher weights to ternary is a severe quantization. BitNet Distillation (manuscript reference [7]) addresses exactly this with a staged fine-tuning pipeline |
 | Confound risk | Up-cycling introduces teacher quality as a second experimental factor. If variant C up-cycles and A/B do not, the comparison measures nothing about precision |
-| MoMGQE-specific | The INT8 and ternary experts would need different conversion procedures from the same teacher, which is itself an asymmetry |
+| MoMQGE-specific | The INT8 and ternary experts would need different conversion procedures from the same teacher, which is itself an asymmetry |
 
 Recommendation, consistent with the manuscript: **scratch for the primary experiment; up-cycling as
 a separate later study.** Scratch training is the cleaner test of whether mixed precision helps, and
@@ -976,12 +977,353 @@ because its LR was never tuned, which would confound the precision comparison.
 | Ternary tensors all zero at step 0 | No `-1`/`+1` symbols | Init too small relative to rounding threshold | Assert symbol distribution at step 0 (§10.1) |
 | Rare-token embeddings shrink to zero | Norm decay on unused rows | Weight decay applied to embeddings | Exclude from decay (§6.3) |
 | Optimizer memory blowup | OOM despite a small model | Dense gradients through the embedding | Preserve sparsity (§9.4 of Document 02) |
-| Validation loss lower than train loss | Suspicious | Leakage, or dropout/BN-style train-test mismatch (MoMGQE has neither) | Audit the split; check eval uses the same packing |
+| Validation loss lower than train loss | Suspicious | Leakage, or dropout/BN-style train-test mismatch (MoMQGE has neither) | Audit the split; check eval uses the same packing |
 | Variants differ in LR only | C wins by a large margin | Undisclosed asymmetric tuning | Symmetric sweep protocol (§7.5), recorded in the manifest |
 
 ---
 
-## 14. Checklist
+## 14. v2: Four-stage training schedule (proposed)
+
+**Status: PROPOSED.** Not implemented. §1–§13 describe the v1 pipeline, which remains the reference
+implementation and the **Baseline**. Source: [`010-update_arch.md`](010-update_arch.md).
+
+v2 does not train every component at full freedom from step 0. It introduces a **phase structure**
+on top of the v1 schedule, a **four-term objective**, and **three optimizer parameter groups**. Each
+of the three is a departure from v1 that must be disclosed.
+
+### 14.1 The four stages
+
+| Stage | Name | Proposed steps | Precision mode | What is trained | Goal |
+|---|---|---|---|---|---|
+| **1** | Expert warmup | 1,000 | Soft / fixed initialization | Experts (all precision levels, QAT) | Prevent experts from starting with weak representations because no gradient reached them |
+| **2** | Router learning | 2,000 | Soft | MLP router, top-2 | Teach the router which experts help prediction |
+| **3** | Precision learning | 5,000 | Soft + budget | Precision logits + master weights | Learn a per-expert precision distribution |
+| **4** | Hardening | 2,000 | **Hard** | Master weights (fine-tune) | Move from fake quantization to a deployable low-precision representation |
+| | **Total** | **10,000** | | | |
+
+The proposal is explicit that these are "a proposed experimental budget, not proven numbers."
+
+### 14.2 Stage rules, and what each stage must not do
+
+**Stage 1 — Expert warmup.** QAT is applied at **all four** precision levels, the precision
+distribution is held near-uniform, and — critically — training must **not rely on the top-K router
+alone**. §11.1 already establishes the v1 rule: an expert not selected for any token in a batch
+receives **zero gradient**, which is correct behaviour, not a bug. With `k = 2` and `E = 10`, each
+expert sees ~20% of tokens, so a cold start with a random router can leave several experts untrained
+before the router has any signal.
+
+**Blocking decision (D7).** The proposal says "do not rely on the Top-K Router alone" but does not say
+what replaces it. At least four mechanisms are consistent with the text, and they are not equivalent:
+
+| Option | Mechanism | Cost | Risk |
+|---|---|---|---|
+| (a) | Noisy top-k (§3.2 of [Document 05](05-mixture-of-experts.md)) | One extra `d x E` matrix | Adds a parameter the Baseline does not have |
+| (b) | Dense routing (all `E` experts) annealed to top-2 | ~5x MoE compute in Stage 1 | Largest cost; changes the compute profile |
+| (c) | Random routing with annealed probability | None | Stochastic; harder to reproduce |
+| (d) | High `k` (e.g. `k = E`) annealed down to 2 | Scales with `k` | Annealing `k` changes the active-parameter count mid-run |
+
+Stage 2's instruction to "gradually reduce reliance on random routing" points at (c), but the choice
+MUST be made, recorded in the run config, and applied identically to every run in the matrix.
+
+**Stage 2 — Router learning.** The MLP router and top-2 are enabled; expert utilization is monitored;
+random routing is annealed out. **The precision controller should remain frozen or near-uniform here**,
+so that Stage 2 isolates the router change. If precision learning begins in Stage 2, E1 and E2 are no
+longer separable.
+
+**Stage 3 — Precision learning.** Precision logits are unfrozen, temperature is annealed downward, and
+`L_budget` enters with a small weight. Master weights keep updating. This is the only stage in which
+`alpha_e` is meaningfully learning, and it is 50% of the proposed budget.
+
+**Stage 4 — Hardening.** `b*(e) = argmax_b P(b|e)` per expert, the soft mixture is removed, the model
+is re-evaluated with the actual quantization path, and a fine-tune follows if needed. **Stage 4 is not
+optional.** The proposal is unambiguous: "we do not consider the experiment successful until we
+re-evaluate the model after Hard Selection using actual quantization." A Stage-3 checkpoint is a
+research artifact, not a result.
+
+**Blocking decision (D8).** The v1 LR schedule (§7.2) is `warmup_then_cosine` over `total_steps`. The
+four stages are a *phase* structure, not an LR schedule, and the proposal does not say how they
+compose. Three options exist, and they are not equivalent:
+
+- One cosine spanning all 10,000 steps, with stages as a curriculum overlay (simplest).
+- A cosine per stage, restarting at each stage boundary (gives each stage a full LR range).
+- A single cosine, but with a per-group LR multiplier changed at stage boundaries.
+
+Restarting the schedule at stage boundaries means the Stage-4 fine-tune starts at a high LR, which is
+usually wrong for a short fine-tune. **The composition MUST be chosen and disclosed**, and whatever is
+chosen MUST be applied to the Baseline as well, or the Baseline-vs-v2 comparison is confounded by the
+schedule.
+
+### 14.3 The token-budget problem
+
+This is the single most important caveat in the v2 plan, and it is not stated in the proposal.
+
+```
+tokens per step            = B * T = 32 * 256          =      8,192
+v2 schedule:  10,000 steps x 8,192                     = 81,920,000  ~  81.9M tokens
+v1 plan (§12.2): 1,000M tokens                         = 1,000M
+                                                          122,070 steps
+
+ratio = 81.92M / 1,000M = 8.2%
+```
+
+**A 10,000-step v2 run is 8.2% of the v1 token budget.** §7.5 requires that total steps be identical
+across variants, and §12.2 fixes the prototype budget at 122,070 steps. A Baseline trained for
+122,070 steps and a v2 run trained for 10,000 steps are **not comparable**, and no amount of
+statistical care fixes that. The 8.2% figure is the size of the confound.
+
+Three ways out, and one of them must be chosen before any run:
+
+1. **Match the budget.** Run the Baseline and every v2 run at the same step count. If v2 is 10,000
+   steps, the Baseline is also 10,000 steps — and the result is a statement about *that* budget only.
+2. **Scale v2 up.** Extend the four stages proportionally to 122,070 steps. This is the honest way to
+   compare against the v1 prototype, but it multiplies the cost of the 4x soft-mixture overhead in
+   Stage 3 (§14.4).
+3. **Report both.** Run the matched-budget comparison as primary, and the v1-budget Baseline as a
+   separately labelled reference point.
+
+The proposal's suggestion to use "200K Stories and Variant C and Seed 0 to compare with the current
+Baseline" does not resolve this, and additionally conflicts with §11.3, which requires **at least three
+seeds per principal variant**. A single "Seed 0" run cannot support the pre-registered protocol in
+[Document 08 §6](08-evaluation.md).
+
+### 14.4 The composite objective
+
+```
+L_total = L_LM  +  lambda_bal * L_bal  +  lambda_z * L_z  +  lambda_budget * L_budget
+```
+
+| Term | v1? | Definition | Reference |
+|---|---|---|---|
+| `L_LM` | Yes (`L_CE`) | `CE(logits, targets)`, masked, divided by unmasked token count | §5.2–§5.3 |
+| `L_bal` | Yes (`L_balance`) | `E * sum_e frac_e * prob_e`, per layer, summed over 4 layers | §5.4, [Document 05 §6.2](05-mixture-of-experts.md) |
+| `L_z` | **No** | `mean( (logsumexp(z))^2 )` over router logits | [Document 05 §13.6](05-mixture-of-experts.md) |
+| `L_budget` | **No** | `( sum_e u_e B_e - B_target )^2` | §14.5 |
+
+`L_LM` and `L_bal` are unchanged in form and MUST keep v1's settings: `lambda_balance = 0.01`, per
+layer, summed over 4 layers, with the `E`-scaling confound of §5.4 still acknowledged. All four terms
+MUST be logged **separately**, never only as a sum — the v1 rule in §5.4 extends to all four.
+
+**`lambda_z` and `lambda_budget` are not given in the proposal.** They are blocking decisions. Two
+scale references to set them against:
+
+```
+L_bal     at perfect balance, per layer :  1.0      (4 layers -> 4.0)
+L_z       at zero logits                :  ln(10)^2 = 5.302
+L_budget  at uniform init               :  0.803 (per-slot reading) or 48.48 (pool reading)
+```
+
+`lambda_z` MUST be set well below `lambda_balance = 0.01` (see [Document 05 §13.6](05-mixture-of-experts.md)),
+and `lambda_budget` MUST be small at first — the proposal says so directly: "we do not want to use the
+Budget Loss strongly at the beginning; it may push the system to choose lower precision even if that
+hurts prediction quality."
+
+**The 4x soft-mixture cost is a training-budget item, not a footnote.** During Stages 1–3 the soft
+mixture evaluates all four quantized branches per expert, so quantization work per expert is ~4x.
+This is pure overhead with no memory benefit, and it MUST appear in the training-time and peak-VRAM
+accounting, not only in the inference accounting.
+
+### 14.5 The precision budget loss, and the `u_e` ambiguity
+
+```
+PRECISION_COSTS = [ 1.585, 2, 4, 8 ]        # ternary, int2, int4, int8   (theoretical)
+B_e      = sum_b P(b|e) * c_b              # expected cost for expert e
+L_budget = ( sum_e u_e * B_e  -  B_target )^2
+```
+
+The proposal describes `u_e` only as "the expert utilization weight." That phrase admits two readings
+that differ by ~60x in loss magnitude at initialization. This is **blocking decision D5**.
+
+**Reading 1 — per-slot (traffic-weighted).** `u_e = frac_e`, the fraction of top-K assignments that
+went to expert `e`, and `B_target` is a target *average cost per expert slot*. At uniform
+initialization (`alpha_e = 0`, so `P(b|e) = 1/4` for every `b`):
+
+```
+B_e = (1.585 + 2 + 4 + 8) / 4 = 15.585 / 4 = 3.896 bits per expert
+uniform routing: frac_e = 0.1 for all e
+sum_e u_e B_e = 10 * 0.1 * 3.896 = 3.896
+with B_target = 3:   L_budget = (3.896 - 3)^2 = 0.803
+```
+
+**Reading 2 — pool inventory.** `u_e = 1` for all `e`, and `B_target` is a target *total pool budget*.
+Same initialization:
+
+```
+sum_e u_e B_e = 10 * 3.896 = 38.96
+with B_target = 32 (the v1 physical pool budget):
+                  L_budget = (38.96 - 32)^2 = 48.48
+```
+
+```
+48.48 / 0.803 = 60.4
+```
+
+So the same nominal loss, with the same `lambda_budget`, exerts **60x different pressure** depending on
+which reading is implemented. A run configured under one reading cannot be compared with a run
+configured under the other, and a reported `lambda_budget` is meaningless without stating the reading.
+
+Three further properties that MUST be understood before implementing:
+
+1. **The two readings are not just rescalings — they couple differently to routing.** Under Reading 1,
+   `u_e = frac_e` means the budget is *traffic-weighted*: an expert that receives no traffic
+   contributes nothing, so the loss can be reduced by starving expensive experts rather than by
+   lowering their precision. That is a route to **expert collapse driven by the budget loss**, which is
+   a failure mode the proposal does not list. Under Reading 2, `u_e = 1` is constant, so the loss is a
+   pure function of the precision distribution and cannot induce collapse.
+2. **Gradient flows only through `P(b|e)`.** `frac_e` comes from a discrete count of argmax selections
+   and has no gradient — exactly the property §6.3 of [Document 05](05-mixture-of-experts.md) uses to
+   explain why `sum frac_e^2` alone fails. So under Reading 1, `u_e` is a *modulator*, not a
+   differentiability path, and the budget loss cannot teach the router anything.
+3. **The anchor to v1 is Reading 2.** The v1 pool budget is `28.68` theoretical / `32` physical
+   ([Document 04 §9.3](04-mixed-precision-and-quantization.md)), which is a **pool** quantity, not a
+   per-slot one. For reference, the v1 per-slot physical average is `32 / 10 = 3.200` bits. A
+   `B_target` of `3` bits per slot under Reading 1 is close to but **not equal to** the v1 baseline
+   (`3.200`), so "target 3 bits" is not "match v1" — it is 6.3% below v1.
+
+**Recommendation:** implement Reading 2 (`u_e = 1`, `B_target` in pool units) as the primary, because
+it is anchored to the existing bit-budget convention, cannot induce routing collapse, and makes
+`B_target = 32` mean "match the v1 physical pool budget" exactly. Run Reading 1 as a disclosed
+ablation. Whichever is chosen MUST be recorded in the run manifest.
+
+### 14.6 Optimizer parameter groups
+
+v2 replaces §7.4's "one global `max_lr`" recommendation with three groups:
+
+```
+optimizer = AdamW([
+    { "params": expert_parameters,    "lr": 2e-4, "weight_decay": 0.1  },
+    { "params": router_parameters,    "lr": 1e-4, "weight_decay": 0.01 },
+    { "params": precision_parameters, "lr": 5e-3, "weight_decay": 0.0  },
+], betas=(0.9, 0.95))
+```
+
+The proposal labels these "an experimental starting point, not final values." Four consequences:
+
+**1. This conflicts with §7.4, and the conflict must be resolved explicitly.** §7.4 recommends one
+global `max_lr` for the baseline and places per-group rates in an ablation, because "they multiply the
+tuning cost and the risk of undisclosed variant-specific tuning." v2 mandates per-group rates. If the
+Baseline keeps one global LR and v2 uses three groups, the Baseline-vs-E1 comparison is confounded by
+the optimizer configuration. **Recommended resolution:** apply the same three-group structure to the
+Baseline, with the precision group present but frozen (so the parameter-group *shape* matches while the
+precision behaviour does not). Any other resolution MUST be disclosed.
+
+**2. `2e-4` is below v1's stated sweep range.** §7.3 gives `3e-4` to `1e-3` for small models. So v2's
+expert LR is *outside* the range v1 considers typical. It MAY be right — a 4x soft-mixture objective is
+not the v1 objective — but it is untuned, and §7.5's symmetric sweep protocol applies to it in full:
+the same grid, the same selection metric, on every run in the matrix.
+
+**3. The precision LR can saturate the softmax within Stage 3.** Adam's update magnitude is
+approximately `lr` regardless of gradient scale, so each of the 40 precision logits can move by up to
+`5e-3` per step. Over Stage 3's 5,000 steps:
+
+```
+5,000 steps x 5e-3 = 25.0 maximum logit drift
+effective softmax argument = drift / tau = 25.0 / 2.0 = 12.5
+probability ratio between two choices = e^12.5 ~ 268,000
+```
+
+So the precision distribution can go from uniform to **fully saturated** well inside Stage 3, before
+the temperature anneal has had a chance to shape it. With `weight_decay = 0.0` on this group there is
+no restoring force. **The precision LR and the temperature schedule are a coupled pair and MUST be
+tuned together**, not independently — and the precision entropy ([Document 05 §13.9](05-mixture-of-experts.md))
+MUST be logged from the first step of Stage 3, because a collapse here is silent.
+
+**4. `weight_decay = 0.0` on the precision group is correct and should be kept.** Decaying `alpha_e`
+toward zero would pull every expert back toward a uniform precision distribution, which is the
+opposite of the objective. This is the same reasoning as §6.3's exclusion of norm gains from decay.
+
+**Betas changed.** v1 does not state `betas`; v2 specifies `(0.9, 0.95)`. If the v1 Baseline uses
+`(0.9, 0.999)`, this is another optimizer difference that must be disclosed or equalized.
+
+### 14.7 Temperature schedule
+
+```
+P(b|e) = softmax( alpha_e / tau )
+```
+
+The proposal gives `temperature = 2.0` at construction and says to "lower the temperature gradually" in
+Stage 3, with the warning: "do not let the temperature drop quickly before every expert has had enough
+training."
+
+What the proposal does **not** give: the starting value for Stage 3, the final value, the annealing
+shape, or whether `tau` anneals during Stages 1–2. These are blocking decisions, and they interact
+with the precision LR (§14.6, point 3) — a lower `tau` amplifies the effective logit drift, so
+annealing `tau` down while `lr = 5e-3` is still active compounds the saturation risk.
+
+`tau` MUST be logged every step, and the checkpoint MUST store it (§14.9).
+
+### 14.8 The run matrix
+
+| Run | Router | Precision | Isolates |
+|---|---|---|---|
+| **Baseline** | Original (linear) | Fixed (v1: 2 INT8 + 8 ternary) | — the reference |
+| **E1** | MLP | Fixed | The router change alone |
+| **E2** | MLP | Learnable (soft) | Router + learnable precision, no budget |
+| **E3** | MLP | Learnable + budget | The effect of the budget constraint |
+| **E4** | MLP | Hard-selected | The soft-to-hard gap |
+
+Every run MUST share: dataset split, tokenizer, data mixture, total steps, and — as far as possible —
+initialization seed. Two observations about this matrix:
+
+**E1 is the load-bearing row.** It is the only run that isolates the router change from the precision
+change. If E1 is skipped or confounded, nothing else in the matrix is interpretable, because every
+v2 result would combine two changes. This is also why decision D4 (the 8-bit range,
+[Document 04 §14.2](04-mixed-precision-and-quantization.md)) and the `lambda_z` question
+([Document 05 §13.6](05-mixture-of-experts.md)) matter: if E1 also changes the INT8 operator or adds
+the z-loss, E1 vs Baseline measures three things at once.
+
+**E3 vs E2 is not a clean ablation of the budget loss** unless `lambda_budget` is the *only*
+difference. In particular, if E3 also anneals temperature and E2 does not, the comparison is
+confounded. Every difference between adjacent rows MUST be enumerated in the run manifest.
+
+**"Baseline" here means v1 variant C.** The v1 variants A (all-ternary) and B (all-4-bit) are a
+*different* axis — they are matched-budget precision baselines, not router baselines. The v2 matrix
+does not replace them; it adds a second axis.
+
+### 14.9 Checkpoint contents (v2 additions)
+
+§11.2's structure is unchanged. v2 adds:
+
+```
+model/
+   precision_logits alpha_e  [E, 4]  FP32       # NOT derived; must be restorable
+   temperature tau           scalar             # so P(b|e) is reproducible
+   stage                     integer 1..4
+   hard_selection b*(e)      [E]                # Stage 4 only; absent before
+optimizer/
+   AdamW m, v for the precision group as well   # 40 x 4 FP32 states
+run/
+   budget_reading            per-slot | pool    # decision D5
+   budget_target B_target
+   lambda_z, lambda_budget
+   2-bit scale convention    A | B | C          # decision D3
+   router width              256, 128            # §13.1 of Document 05
+   stage-1 exploration mode  a | b | c | d       # decision D7
+   schedule composition      single | per-stage | group-multiplier   # decision D8
+```
+
+A Stage-3 checkpoint without `alpha_e` and `tau` is **not resumable into Stage 4**, because
+`b*(e) = argmax_b P(b|e)` cannot be recomputed. This is the one v2 checkpoint requirement that has no
+v1 analogue and it is easy to get wrong.
+
+### 14.10 Failure modes specific to the v2 schedule
+
+| Failure | Symptom | Cause | Fix |
+|---|---|---|---|
+| Precision saturates in Stage 3 | `precision_entropy` collapses to ~0 within a few hundred steps | `lr = 5e-3` x 5,000 steps is enough to saturate the softmax (§14.6) | Lower the precision LR; slow the temperature anneal; log entropy from step 0 of Stage 3 |
+| Budget loss induces collapse | `frac_e` concentrates on cheap experts while `L_bal` rises | Reading 1 (`u_e = frac_e`) rewards starving expensive experts | Switch to Reading 2 (`u_e = 1`) |
+| Budget loss dominates | Validation loss rises while `L_budget` falls | `lambda_budget` too large, or the wrong `B_target` reading | Reduce `lambda_budget`; verify the reading |
+| Router flattens | Router entropy pinned at `ln 10`; `L_balance` stuck at `1.0` | `lambda_z` too large | Set `lambda_z` below `lambda_balance` |
+| Experts untrained after Stage 1 | Several experts have near-zero gradient norm history | Top-K routing used from step 0 with no exploration | Resolve decision D7; verify per-expert gradient norms |
+| Soft-to-hard gap | `L_val(hard) >> L_val(soft)` | The soft mixture was carrying the quality | Stage-4 fine-tune; report `gap` and `recovery` |
+| Baseline not comparable | v2 beats Baseline "at 10K steps" | Token-budget mismatch of 8.2% (§14.3) | Match budgets, or label the comparison explicitly |
+| Single-seed result | Reported as a finding | "Seed 0" suggestion conflicts with §11.3 | ≥ 3 seeds per principal variant |
+
+---
+
+## 15. Checklist
+
+Items marked **[v2]** apply to the proposed MoMQGE-LP pipeline only. The v1 Baseline MUST satisfy the
+unmarked items and MUST NOT be modified to satisfy the **[v2]** ones.
 
 **Data**
 
@@ -1038,3 +1380,35 @@ because its LR was never tuned, which would confound the precision comparison.
 - [ ] Checkpoints store latent FP32 weights plus optimizer state, not quantized values.
 - [ ] All telemetry in §11.1 logged.
 - [ ] Results reported as mean ± spread across seeds, never as a single seed.
+
+**v2 schedule and objective [v2]**
+
+- [ ] **[v2]** Stage boundaries recorded as explicit step counts in the run config, not inferred.
+- [ ] **[v2]** Decision **D7** (Stage-1 routing exploration mode) resolved, recorded, and identical
+      across runs.
+- [ ] **[v2]** Decision **D8** (LR-schedule composition across stages) resolved, recorded, and
+      applied to the Baseline as well.
+- [ ] **[v2]** Precision controller frozen during Stage 2, so E1 and E2 remain separable.
+- [ ] **[v2]** Stage 4 executed and the model re-evaluated with the **actual** quantization path. A
+      Stage-3 checkpoint is not a result.
+- [ ] **[v2]** All four loss terms (`L_LM`, `L_bal`, `L_z`, `L_budget`) logged **separately**.
+- [ ] **[v2]** `lambda_z` and `lambda_budget` chosen and recorded; `lambda_z < lambda_balance`.
+- [ ] **[v2]** Decision **D5** (budget reading: per-slot vs pool) resolved and recorded in the
+      manifest; `B_target` stated in the same units.
+- [ ] **[v2]** Precision entropy logged from the **first step of Stage 3**, not only at the end.
+- [ ] **[v2]** Temperature `tau` logged every step and stored in every checkpoint.
+- [ ] **[v2]** Three optimizer groups present; the Baseline uses the same group *shape* with the
+      precision group frozen, or the difference is disclosed.
+- [ ] **[v2]** `betas` identical between Baseline and every v2 run, or the difference is disclosed.
+- [ ] **[v2]** Expert LR swept under §7.5's symmetric protocol — `2e-4` is outside v1's stated
+      `3e-4`–`1e-3` range and is untuned.
+- [ ] **[v2]** Precision LR and temperature schedule tuned **together**, not independently.
+- [ ] **[v2]** The 4x soft-mixture quantization cost appears in the training-time and peak-VRAM
+      accounting.
+- [ ] **[v2]** Checkpoints store `alpha_e`, `tau`, `stage`, and (Stage 4) `b*(e)`; a Stage-3
+      checkpoint without `alpha_e` and `tau` is not resumable into Stage 4.
+- [ ] **[v2]** Run matrix executed as Baseline / E1 / E2 / E3 / E4 with every adjacent-row difference
+      enumerated in the manifest.
+- [ ] **[v2]** Total steps identical across Baseline and every v2 run, or the 8.2% token-budget
+      mismatch is stated explicitly alongside the result.
+- [ ] **[v2]** ≥ 3 seeds per principal variant. A single "Seed 0" run does not satisfy §11.3.
