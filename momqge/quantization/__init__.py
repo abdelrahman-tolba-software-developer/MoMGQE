@@ -1,8 +1,8 @@
 """Quantization-aware training (QAT) primitives for MoMQGE.
 
-This package holds the fake quantizers, the quantized layers built on them, the invariants that MUST
-be asserted inside the training loop, and the quantization telemetry of ``docs/04`` §8 and
-``docs/03`` §11.1.
+This package holds the four-branch quantizer engine and the precision mixture of ``docs/04`` §14,
+the quantized layers built on them, the invariants that MUST be asserted inside the training loop
+(``docs/04`` §8.5), and the quantization telemetry of ``docs/03`` §11.1.
 
 **Fake quantization provides no memory reduction and no speedup.** The latent FP32 master weights
 stay resident, every quantized value is reconstructed on each forward pass, and the matmuls still
@@ -17,6 +17,7 @@ physical packed (INT2) convention, and the two conventions MUST NOT be mixed in 
 from __future__ import annotations
 
 from .invariants import (
+    assert_int2_uses_negative_tail,
     assert_int8_act_invariant,
     assert_int8_full_range,
     assert_int8_weight_invariant,
@@ -26,14 +27,22 @@ from .invariants import (
     quantization_error,
     ternary_symbol_histogram,
 )
-from .layers import BitLinear, Int8Linear, QuantEmbedding
+from .layers import Int8Linear, PrecisionLinear, QuantEmbedding
 from .ste import (
+    PRECISION_CHOICES,
+    PRECISION_COSTS_PHYSICAL,
+    PRECISION_COSTS_THEORETICAL,
+    UNIFORM_GRIDS,
     act_quant_int8,
     int8_act_scale,
     int8_weight_scale,
     int8_weight_ste,
+    precision_branches,
+    precision_mixture,
     ternary_scale,
     ternary_ste,
+    uniform_weight_scale,
+    uniform_weight_ste,
 )
 from .telemetry import (
     EXPECTED_GAUSSIAN_NONZERO_FRACTION,
@@ -47,10 +56,15 @@ from .telemetry import (
 __all__ = [
     "EXPECTED_GAUSSIAN_NONZERO_FRACTION",
     "EXPECTED_GAUSSIAN_ZERO_FRACTION",
-    "BitLinear",
+    "PRECISION_CHOICES",
+    "PRECISION_COSTS_PHYSICAL",
+    "PRECISION_COSTS_THEORETICAL",
+    "UNIFORM_GRIDS",
     "Int8Linear",
+    "PrecisionLinear",
     "QuantEmbedding",
     "act_quant_int8",
+    "assert_int2_uses_negative_tail",
     "assert_int8_act_invariant",
     "assert_int8_full_range",
     "assert_int8_weight_invariant",
@@ -62,10 +76,14 @@ __all__ = [
     "int8_weight_scale",
     "int8_weight_ste",
     "latent_weight_norm",
+    "precision_branches",
+    "precision_mixture",
     "quantization_error",
     "step0_ternary_health",
     "ternary_scale",
     "ternary_ste",
     "ternary_symbol_histogram",
     "ternary_zero_fraction",
+    "uniform_weight_scale",
+    "uniform_weight_ste",
 ]

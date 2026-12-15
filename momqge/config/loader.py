@@ -138,7 +138,7 @@ def apply_overrides(cfg: RunConfig, overrides: Sequence[str]) -> RunConfig:
     Args:
         cfg: The configuration to derive from.
         overrides: Dotted override strings, for example ``"model.vocab_size=16000"``,
-            ``"training.optim.lr=1e-3"``, or ``"moe.aux_loss_coefficient=0.02"``.
+            ``"training.optim.lr=1e-3"``, or ``"moe.balance_coefficient=0.02"``.
 
     Returns:
         A new, validated configuration. ``cfg`` is not modified.

@@ -22,9 +22,10 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
-from .ste import _work
+from .ste import UNIFORM_GRIDS, _work
 
 __all__ = [
+    "assert_int2_uses_negative_tail",
     "assert_int8_act_invariant",
     "assert_int8_full_range",
     "assert_int8_weight_invariant",
@@ -290,20 +291,30 @@ def assert_int8_full_range(
     scale: Tensor,
     qmax: int = 127,
     tol: float = 0.0,
+    qmin: int | None = None,
 ) -> None:
-    """Assert invariant A5: every output channel uses the full INT8 range.
+    """Assert invariant A5: every output channel uses the full range of its grid.
 
-    ``max |W_hat[j, :]| == qmax * s_j`` must hold for every row ``j``. A channel whose latent
-    weights are identically zero has a scale pinned at the epsilon floor and cannot satisfy this:
-    such a channel is a genuine violation and MUST be reported rather than silently skipped, which
-    is why a deliberately zeroed row (for example the ``padding_idx`` row of
+    ``max |W_hat[j, :]| == qmax_eff * s_j`` must hold for every row ``j``, where
+    ``qmax_eff = max(|qmin|, |qmax|)``. That matters under convention B (docs/04 §14.3): an int2 grid
+    is ``(-2, +1)``, so the extreme magnitude a correctly quantized channel can reach is ``2 * s_j``,
+    not ``1 * s_j``. Passing only ``qmax=1`` and asserting ``max|W_hat| == 1 * s_j`` would fail on
+    every tensor the int2 branch produces correctly -- a bug in the invariant, not in the quantizer,
+    and the reason ``qmin`` is accepted here. Omitting ``qmin`` keeps the historical ``qmax``-only
+    reading, so the int8 default is unchanged.
+
+    A channel whose latent weights are identically zero has a scale pinned at the epsilon floor and
+    cannot satisfy this: such a channel is a genuine violation and MUST be reported rather than
+    silently skipped, which is why a deliberately zeroed row (for example the ``padding_idx`` row of
     :class:`~momqge.quantization.layers.QuantEmbedding`) MUST be sliced out before the call.
 
     Args:
-        w_hat: Dequantized INT8 weight, shape ``[out, in]``.
+        w_hat: Dequantized weight, shape ``[out, in]``.
         scale: The ``[out, 1]`` per-output-channel scale (a scalar is broadcast).
         qmax: Upper bound of the grid (default ``127``).
-        tol: Maximum allowed absolute deviation from ``qmax * s_j``.
+        tol: Maximum allowed absolute deviation from ``qmax_eff * s_j``.
+        qmin: Lower bound of the grid. When given, the asserted extreme is
+            ``max(abs(qmin), abs(qmax))`` instead of ``qmax`` alone.
 
     Raises:
         ValueError: If ``w_hat`` is not at least 2-D or ``scale`` does not broadcast per row.
@@ -319,8 +330,9 @@ def assert_int8_full_range(
             f"scale must hold one value per output channel ({w_hat.shape[0]}) or a single scalar, "
             f"got {flat_scale.numel()}"
         )
+    qmax_eff = max(abs(qmin), abs(qmax)) if qmin is not None else abs(qmax)
     per_channel = w_hat.abs().amax(dim=1)
-    target = flat_scale * float(qmax)
+    target = flat_scale * float(qmax_eff)
     deviation = (per_channel - target).abs()
     index, value = _worst(deviation)
     if value > tol:
@@ -396,13 +408,15 @@ def check_all_invariants(
     """Run A4 and the precision-specific invariant in one call.
 
     Convenience wrapper for the training loop: A4 (finite, positive scales) always runs first, then
-    A1 for ``"ternary"``, A2 for ``"int8"`` and A3 for ``"int8_act"``. ``full_range=True`` adds A5
-    for the INT8 weight case.
+    A1 for ``"ternary"`` and A2 for each of the uniform levels ``"int2"``, ``"int4"``, ``"int8"`` --
+    all three share the already-generic grid check, differing only in their default ``qmin``/``qmax``
+    -- and A3 for ``"int8_act"``. ``full_range=True`` adds A5 for the uniform weight cases.
 
     Args:
         w_hat: Dequantized tensor to check.
         scale: The scale that produced ``w_hat``.
-        precision: One of ``"ternary"``, ``"int8"`` or ``"int8_act"``.
+        precision: One of ``"ternary"``, ``"int2"``, ``"int4"``, ``"int8"`` or ``"int8_act"``.
+            The three uniform levels default to the convention-B grids of docs/04 §14.3.
         qmin: Lower grid bound; ``None`` selects the spec default for ``precision``.
         qmax: Upper grid bound; ``None`` selects the spec default for ``precision``.
         tol: Maximum allowed deviation from the integer grid; ``None`` keeps each invariant's own
@@ -420,12 +434,28 @@ def check_all_invariants(
         if full_range:
             raise ValueError("A5 (full range) is an INT8 invariant; it does not apply to ternary")
         return
-    if precision == "int8":
-        low = -127 if qmin is None else qmin
-        high = 127 if qmax is None else qmax
+    # Defaults come from the single grid table in `ste.UNIFORM_GRIDS` rather than a second literal
+    # here: convention B's grids ARE the spec, and re-typing them would let the assertion drift from
+    # the operator it exists to certify.
+    if precision in UNIFORM_GRIDS:
+        default_min, default_max = UNIFORM_GRIDS[precision]
+        low = default_min if qmin is None else qmin
+        high = default_max if qmax is None else qmax
         assert_int8_weight_invariant(w_hat, scale, qmin=low, qmax=high, tol=tol)
         if full_range:
-            assert_int8_full_range(w_hat, scale, qmax=high)
+            if abs(low) != abs(high):
+                # A5 is a property of a SYMMETRIC grid. The scale is `row_max / max(|qmin|, |qmax|)`,
+                # so the channel that attains the row maximum maps to exactly +/-max(|qmin|,|qmax|) --
+                # and on an asymmetric grid such as convention B's int2 `(-2, +1)` a POSITIVE row
+                # maximum is then clipped back to `+1`, leaving that channel a factor of two short of
+                # `qmax_eff * s_j` even though it quantized correctly. Treating that as a violation
+                # would flag roughly half of every correctly quantized int2 tensor.
+                raise ValueError(
+                    f"A5 (full range) presumes a symmetric grid; {precision!r} uses [{low}, {high}]. "
+                    "Use assert_int8_full_range directly with a known-symmetric grid, or "
+                    "assert_int2_uses_negative_tail for the int2 liveness check (docs/04 §14.3)."
+                )
+            assert_int8_full_range(w_hat, scale, qmax=high, qmin=low)
         return
     if precision == "int8_act":
         low = -128 if qmin is None else qmin
@@ -437,5 +467,47 @@ def check_all_invariants(
         assert_int8_act_invariant(w_hat, scale, qmin=low, qmax=high, tol=tol)
         return
     raise ValueError(
-        f"unknown precision {precision!r}; expected 'ternary', 'int8' or 'int8_act'"
+        f"unknown precision {precision!r}; expected 'ternary', 'int2', 'int4', 'int8' or 'int8_act'"
+    )
+
+
+def assert_int2_uses_negative_tail(w_hat: Tensor, scale: Tensor, tol: float = 1e-6) -> None:
+    """Assert invariant B3: the int2 branch really reaches its ``-2`` symbol.
+
+    docs/04 §14.3 records the specific drafting bug this guards: a ``b``-bit grid computed as the
+    symmetric ``2^(b-1) - 1`` range gives int2 the set ``{-1, 0, +1}``, which is the ternary operator
+    wearing a different name -- three symbols in a two-bit container, and every metric still looks
+    plausible. A correctly quantized int2 tensor on a non-degenerate weight MUST contain at least one
+    element equal to ``qmin * s_j``.
+
+    This is deliberately a *separate* assertion from A2 rather than an extension of it: A2 checks that
+    every value lies on the grid, which ``{-1, 0, +1}`` satisfies. Only a liveness check on the
+    negative tail distinguishes the two.
+
+    Args:
+        w_hat: Dequantized int2 weight, shape ``[out, in]``.
+        scale: The ``[out, 1]`` per-output-channel scale that produced ``w_hat``.
+        tol: Absolute slack, in grid units, on the comparison against ``-2``.
+
+    Raises:
+        ValueError: If ``w_hat`` is not at least 2-D.
+        AssertionError: If no element of a non-degenerate tensor uses the ``-2`` symbol.
+    """
+    if w_hat.ndim < 2:
+        raise ValueError(
+            f"assert_int2_uses_negative_tail expects a [out, in] tensor, got shape {tuple(w_hat.shape)}"
+        )
+    ratio = _ratio(w_hat, scale, "B3")
+    rounded = torch.round(ratio)
+    if bool((ratio + 2.0).abs().le(tol).any()):
+        return
+    if bool((rounded == 0).all()):
+        # An all-zero tensor is degenerate rather than wrong: nothing reached any symbol at all.
+        return
+    symbols = sorted({int(v) for v in rounded.unique().tolist()})
+    raise AssertionError(
+        f"B3 violated: the int2 branch never emitted its -2 symbol; the observed symbol set is "
+        f"{symbols}. A three-symbol set {{-1, 0, 1}} means the int2 grid silently degraded into the "
+        "ternary operator -- the divisor is almost certainly 2**(b-1)-1 rather than "
+        "max(|qmin|, |qmax|) (docs/04 §14.3)."
     )

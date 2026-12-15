@@ -30,20 +30,92 @@ import torch
 from torch import Tensor
 
 __all__ = [
+    "PRECISION_CHOICES",
+    "PRECISION_COSTS_PHYSICAL",
+    "PRECISION_COSTS_THEORETICAL",
+    "UNIFORM_GRIDS",
     "act_quant_int8",
     "int8_act_scale",
     "int8_weight_scale",
     "int8_weight_ste",
+    "precision_branches",
+    "precision_mixture",
     "ternary_scale",
     "ternary_ste",
+    "uniform_weight_scale",
+    "uniform_weight_ste",
 ]
 
 # Floating-point dtypes whose quantizer arithmetic MUST be widened to FP32 before dividing by the
 # scale (see :func:`_work`).
 _REDUCED_PRECISION_FLOATS: tuple[torch.dtype, ...] = (torch.float16, torch.bfloat16)
 
-# The INT8 grid divisor fixed by the spec: both INT8 scales are ``max(|.|) / 127``.
-_INT8_SCALE_DIVISOR: float = 127.0
+# ---------------------------------------------------------------------------
+# v2 (MoMQGE-LP): the four learned-precision levels and their cost conventions
+# ---------------------------------------------------------------------------
+
+PRECISION_CHOICES: tuple[str, ...] = ("ternary", "int2", "int4", "int8")
+"""The precision levels the controller selects over, in canonical branch order.
+
+The order is load-bearing: ``alpha`` is ``[E, 4]``, :func:`precision_branches` stacks in this
+order, and the checkpoint records ``selected_bits`` against it. Changing it silently reinterprets
+every trained controller.
+"""
+
+PRECISION_COSTS_PHYSICAL: tuple[float, ...] = (2.0, 2.0, 4.0, 8.0)
+"""Bits per weight under the fixed-width packed convention (docs/04 §14.7).
+
+Ternary costs 2 here even though it carries only ``log2(3)`` bits of information, because a packed
+INT2 container holds 2 bits. This is the vector the storage/latency budget MUST use.
+"""
+
+PRECISION_COSTS_THEORETICAL: tuple[float, ...] = (1.585, 2.0, 4.0, 8.0)
+"""Bits per weight under the information-theoretic convention (docs/04 §14.7).
+
+``log2(3) ~= 1.585`` for ternary. MUST NOT be mixed with :data:`PRECISION_COSTS_PHYSICAL` inside one
+number: docs/04 §14.7 forbids it, and docs/03 §14.5's worked example is the counter-case.
+"""
+
+UNIFORM_GRIDS: dict[str, tuple[int, int]] = {
+    "int2": (-2, 1),
+    "int4": (-8, 7),
+    "int8": (-127, 127),
+}
+"""Signed ``[qmin, qmax]`` grids of the uniform branches (docs/04 §14.3, convention B).
+
+The grid is asymmetric on purpose: a ``b``-bit two's-complement range is
+``[-2**(b-1), 2**(b-1) - 1]``, so int2 is ``(-2, 1)`` and int4 is ``(-8, 7)``. The naive
+``qmax = 2**(b-1) - 1`` symmetric convention would make int2 ``(-1, 1)``, a three-symbol set that
+is numerically the ternary operator -- the exact silent degradation docs/04 §14.3 warns about.
+"""
+
+
+def _symmetric_divisor(qmin: int, qmax: int) -> float:
+    """Return the scale divisor of the uniform grid ``[qmin, qmax]``.
+
+    ``max(abs(qmin), abs(qmax))`` -- the largest representable magnitude, so the scale maps that
+    magnitude onto exactly one grid step and neither half of the grid is wasted.
+
+    Args:
+        qmin: Lower clipping bound of the grid.
+        qmax: Upper clipping bound of the grid.
+
+    Returns:
+        The divisor as a float: ``2.0`` for int2, ``8.0`` for int4, ``127.0`` for int8.
+
+    Raises:
+        ValueError: If the grid is not a signed range containing zero.
+    """
+    if qmin > 0 or qmax < 0:
+        raise ValueError(f"the uniform grid MUST contain zero, got [{qmin}, {qmax}]")
+    return float(max(abs(qmin), abs(qmax)))
+
+
+# The INT8 grid divisor fixed by the spec: both INT8 scales are ``max(|.|) / 127``. Derived from the
+# one rule instead of written as a literal, so int2/int4/int8 share a definition and int8 keeps its
+# v1 value exactly -- ``_symmetric_divisor(-127, 127) == 127.0`` is asserted in
+# ``tests/test_quantization.py``, which is what preserves the byte-identical INT8 operator.
+_INT8_SCALE_DIVISOR: float = _symmetric_divisor(*UNIFORM_GRIDS["int8"])
 
 
 def _check_float(t: Tensor, name: str) -> None:
@@ -360,3 +432,248 @@ def act_quant_int8(
     scale = int8_act_scale(x, eps)
     x_hat = _quantize_dequantize(x, scale, qmin, qmax)
     return _straight_through(x, x_hat).to(x.dtype)
+
+
+# ---------------------------------------------------------------------------
+# v2 (MoMQGE-LP): the uniform branches and the learned-precision mixture
+# ---------------------------------------------------------------------------
+
+
+def uniform_weight_scale(w: Tensor, qmin: int, qmax: int, eps: float = 1e-8) -> Tensor:
+    """Compute the per-output-channel scale of the uniform grid ``[qmin, qmax]``.
+
+    ``s_j = max(max_i |W[j, i]|, eps) / max(|qmin|, |qmax|)``. This is :func:`int8_weight_scale`
+    generalized over the grid, and it deliberately keeps the **per-output-channel** reduction
+    (``dim=1``) so the property docs/04 §14.1 requires of every learned precision holds by
+    construction: one scale per row of ``W``, never one scale per tensor or per token.
+
+    Args:
+        w: Latent weight tensor ``[out, in]``.
+        qmin: Lower clipping bound of the grid.
+        qmax: Upper clipping bound of the grid.
+        eps: Lower floor of the per-row maximum, guarding against a zero scale (invariant A4).
+
+    Returns:
+        A detached ``[out, 1]`` tensor holding one scale per output channel.
+
+    Raises:
+        TypeError: If ``w`` is not a floating-point tensor.
+        ValueError: If ``w`` is empty, has fewer than two dimensions, or the grid excludes zero.
+    """
+    _check_float(w, "w")
+    if w.ndim < 2:
+        raise ValueError(
+            f"uniform_weight_scale expects a [out_features, in_features] weight (at least 2-D), "
+            f"got shape {tuple(w.shape)}"
+        )
+    divisor = _symmetric_divisor(qmin, qmax)
+    work = _work(w)
+    with torch.no_grad():
+        return work.abs().amax(dim=1, keepdim=True).clamp(min=eps) / divisor
+
+
+def _dequantized_uniform(w: Tensor, qmin: int, qmax: int, eps: float = 1e-8) -> Tensor:
+    """Return the uniform quantize-then-dequantize value of ``w`` without the STE trick.
+
+    Args:
+        w: Latent weight tensor ``[out, in]``.
+        qmin: Lower clipping bound of the grid.
+        qmax: Upper clipping bound of the grid.
+        eps: Lower floor of the per-row maximum.
+
+    Returns:
+        ``s_j * clip(round(w[j, i] / s_j), qmin, qmax)`` in the work dtype, detached.
+    """
+    scale = uniform_weight_scale(w, qmin, qmax, eps)
+    return _quantize_dequantize(w, scale, qmin, qmax)
+
+
+def uniform_weight_ste(w: Tensor, qmin: int, qmax: int, eps: float = 1e-8) -> Tensor:
+    """Fake-quantize ``w`` to the uniform grid ``[qmin, qmax]`` per output channel, with an STE.
+
+    Args:
+        w: Latent weight tensor ``[out, in]``.
+        qmin: Lower clipping bound of the grid.
+        qmax: Upper clipping bound of the grid.
+        eps: Lower floor of the per-row maximum.
+
+    Returns:
+        A tensor with the shape and dtype of ``w`` whose forward value is the grid value and whose
+        gradient w.r.t. ``w`` is the identity.
+    """
+    w_hat = _dequantized_uniform(w, qmin, qmax, eps)
+    return _straight_through(w, w_hat).to(w.dtype)
+
+
+def precision_branches(w: Tensor, *, ternary_eps: float = 1e-5, uniform_eps: float = 1e-8) -> Tensor:
+    """Return all four dequantized weight tables of ``w``, stacked as ``[4, out, in]`` FP32.
+
+    Branch order is :data:`PRECISION_CHOICES`: ``ternary``, ``int2``, ``int4``, ``int8``.
+
+    Ternary is computed by its **own** operator, not routed through the uniform path. It is
+    per-*tensor* with an abs-mean scale and the symbol set ``{-1, 0, +1}``, whereas int2 is
+    per-*output-channel* with an abs-max scale over ``{-2, -1, 0, 1}``. docs/05 §13.8 states
+    explicitly that the two MUST NOT share a kernel even though both sit in a 2-bit container, and
+    conflating them is the single most likely way to lose the v1 byte-identity guarantee.
+
+    The single ``abs()`` reduction is shared between the per-tensor mean and the per-row amax, so
+    producing four tables costs little more than producing one. Each table is bit-identical to the
+    corresponding ``_dequantized_*`` helper called on the same input.
+
+    Args:
+        w: Latent weight tensor ``[out, in]``.
+        ternary_eps: Abs-mean floor of the ternary scale.
+        uniform_eps: Per-row floor of the uniform scales.
+
+    Returns:
+        A detached FP32 ``[4, out, in]`` tensor.
+
+    Raises:
+        TypeError: If ``w`` is not a floating-point tensor.
+        ValueError: If ``w`` is empty or has fewer than two dimensions.
+    """
+    _check_float(w, "w")
+    if w.ndim < 2:
+        raise ValueError(f"precision_branches expects a 2-D weight, got shape {tuple(w.shape)}")
+    work = _work(w)
+    with torch.no_grad():
+        magnitude = work.abs()
+        branches: list[Tensor] = []
+
+        # Branch 0: ternary, per-tensor abs-mean scale (docs/04 §8.1).
+        ternary = magnitude.mean().clamp(min=ternary_eps)
+        branches.append(ternary * torch.round(work / ternary).clamp(-1, 1))
+
+        # Branches 1-3: uniform, per-output-channel abs-max scale (docs/04 §14.3).
+        row_maximum = magnitude.amax(dim=1, keepdim=True)
+        for name in ("int2", "int4", "int8"):
+            qmin, qmax = UNIFORM_GRIDS[name]
+            scale = row_maximum.clamp(min=uniform_eps) / _symmetric_divisor(qmin, qmax)
+            branches.append(scale * torch.round(work / scale).clamp(qmin, qmax))
+
+        return torch.stack(branches, dim=0).float()
+
+
+class _PrecisionMixture(torch.autograd.Function):
+    """Contract the four dequantized tables with the controller's probabilities.
+
+    A custom :class:`~torch.autograd.Function` is required, not an optimization. The naive
+    ``sum_b p_b * Q_b`` written with autograd tensors must **save** ``Q`` for the backward pass,
+    because ``d out / d p_b`` is ``Q_b`` itself. That is ``4 * out * in * 4`` bytes per matrix:
+    at the reference geometry (``4 x 131,072`` FP32) times 120 expert matrices it adds
+    ~251 MB of saved activations on top of ~63 MB of master weights -- a ~3x blow-up of the
+    training footprint. v1 pays nothing here because :func:`_quantize_dequantize` already runs
+    under ``no_grad``.
+
+    Saving only ``(latent, probs)`` and **recomputing** ``Q`` in :meth:`backward` returns memory to
+    v1 levels at the cost of one extra quantization pass per step (~3%).
+
+    The gradient structure is the whole point of v2 and the trap that makes it easy to break:
+
+    * ``grad_latent = g * probs.sum()`` -- the STE: the latent master weight receives the gradient
+      of the *mixture*, scaled by the total probability mass (1.0 for a softmax row).
+    * ``grad_probs[b] = <g, Q_b>`` -- this is the ONLY route into ``alpha``. Wrapping the finished
+      mixture in one outer :func:`_straight_through` instead would ``detach`` the ``p_b`` products
+      and **zero the gradient into the controller**, so precision would never learn while every
+      loss curve still looked healthy (docs/04 §14.5).
+    """
+
+    @staticmethod
+    def forward(
+        ctx: object, latent: Tensor, probs: Tensor, ternary_eps: float, uniform_eps: float
+    ) -> Tensor:
+        """Compute ``sum_b probs[b] * Q_b`` in FP32.
+
+        Args:
+            ctx: Autograd context.
+            latent: The FP32 latent master weight ``[out, in]``.
+            probs: The controller's probability row ``[4]``, expected to sum to 1.
+            ternary_eps: Abs-mean floor of the ternary scale.
+            uniform_eps: Per-row floor of the uniform scales.
+
+        Returns:
+            The effective FP32 weight ``[out, in]``.
+        """
+        tables = precision_branches(
+            latent, ternary_eps=ternary_eps, uniform_eps=uniform_eps
+        )
+        ctx.save_for_backward(latent, probs)  # type: ignore[attr-defined]
+        ctx.ternary_eps = ternary_eps  # type: ignore[attr-defined]
+        ctx.uniform_eps = uniform_eps  # type: ignore[attr-defined]
+        # Measured on CPU/FP32, this exact form is bit-identical (``torch.equal``) to both a naive
+        # per-branch accumulation loop and the collapsed STE sum. It is NOT identical to
+        # ``probs @ Q.reshape(4, -1)`` or ``einsum('b,bij->ij')`` -- both differ by ~4e-9 because
+        # their reduction trees differ -- even though einsum is the faster of the two. Correctness
+        # gates speed here, so neither is used (invariant B7).
+        return (probs.reshape(-1, 1, 1) * tables).sum(dim=0)
+
+    @staticmethod
+    def backward(ctx: object, grad_output: Tensor) -> tuple[Tensor, Tensor, None, None]:
+        """Recompute the tables and return the STE gradient plus the gradient into ``alpha``.
+
+        Args:
+            ctx: Autograd context holding ``(latent, probs)``.
+            grad_output: ``d L / d mixture``, ``[out, in]``.
+
+        Returns:
+            ``(grad_latent, grad_probs, None, None)``.
+        """
+        latent, probs = ctx.saved_tensors  # type: ignore[attr-defined]
+        tables = precision_branches(
+            latent, ternary_eps=ctx.ternary_eps, uniform_eps=ctx.uniform_eps  # type: ignore[attr-defined]
+        )
+        # The STE derivative of ``sum_b p_b * Q_b(W)`` w.r.t. ``W`` is ``sum_b p_b * I``, i.e. a
+        # single scalar times the upstream gradient. Measured: ``grad_probs`` agrees with a naive
+        # per-branch reference loop BIT FOR BIT, but ``grad_latent`` cannot -- the loop accumulates
+        # four separate ``p_b * g`` products, which differs from ``g * sum(p)`` by floating-point
+        # reassociation (~2e-7 at FP32). This closed form is the exact derivative, so the reference
+        # is the one that drifts, not this.
+        grad_latent = grad_output * probs.sum()
+        grad_probs = torch.stack(
+            [(grad_output * tables[b]).sum() for b in range(tables.size(0))]
+        )
+        return grad_latent, grad_probs, None, None
+
+
+def precision_mixture(
+    latent: Tensor,
+    probs: Tensor,
+    *,
+    ternary_eps: float = 1e-5,
+    uniform_eps: float = 1e-8,
+) -> Tensor:
+    """Blend the four fake-quantized views of ``latent`` with the controller's probabilities.
+
+    Implements the effective weight of docs/04 §14.5::
+
+        W_eff = sum_b P(b | e) * Q_b(W)
+
+    where every ``Q_b`` is an STE branch of the *same* latent FP32 master weight. The result is a
+    dense FP32 tensor that lies in no single level set -- which is why the invariant checks MUST
+    run on the detached per-branch tables (see :func:`precision_branches`), never on ``W_eff``,
+    except in hard mode where the mixture collapses to one branch (invariant B7).
+
+    Args:
+        latent: The FP32 latent master weight ``[out, in]``.
+        probs: The precision distribution ``[4]`` for one expert. A softmax row, so it sums to 1.
+        ternary_eps: Abs-mean floor of the ternary scale.
+        uniform_eps: Per-row floor of the uniform scales.
+
+    Returns:
+        The ``[out, in]`` FP32 effective weight, differentiable into both ``latent`` and ``probs``.
+
+    Raises:
+        TypeError: If ``latent`` is not a floating-point tensor.
+        ValueError: If ``probs`` does not hold exactly :data:`PRECISION_CHOICES` entries.
+    """
+    _check_float(latent, "latent")
+    if probs.numel() != len(PRECISION_CHOICES):
+        raise ValueError(
+            f"probs MUST hold one entry per precision {PRECISION_CHOICES}, got {probs.numel()}"
+        )
+    if not probs.is_floating_point():
+        raise TypeError(f"probs MUST be floating point, got {probs.dtype}")
+    return _PrecisionMixture.apply(  # type: ignore[return-value]
+        latent, probs.float(), float(ternary_eps), float(uniform_eps)
+    )
+

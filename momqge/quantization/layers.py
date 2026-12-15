@@ -1,8 +1,9 @@
-"""Quantization-aware layers: :class:`BitLinear`, :class:`Int8Linear`, :class:`QuantEmbedding`.
+"""Quantization-aware layers: :class:`PrecisionLinear`, :class:`Int8Linear`, :class:`QuantEmbedding`.
 
-These are the three quantized modules of the MoMQGE precision map (``docs/04`` §8.4): ternary expert
-weights, INT8 weights, and the INT8 embedding table. Each module keeps a **latent FP32 master
-weight** that the optimizer updates, and applies a fake quantizer to it inside ``forward``.
+These are the quantized modules of the MoMQGE-LP precision map (``docs/04`` §8.4, §14): the
+learned-precision expert layer, the INT8 attention projections, and the INT8 embedding table. Each
+module keeps a **latent FP32 master weight** that the optimizer updates, and applies a fake quantizer
+to it inside ``forward``.
 
 **Fake quantization provides no memory reduction and no speedup.** ``module.weight`` stays an FP32
 tensor of the full size, the quantized values are reconstructed on every forward pass, and the
@@ -11,11 +12,16 @@ latent weights, never the quantized values: a checkpoint of quantized values can
 because the optimizer state refers to the latent weights (``docs/03`` §11.2).
 
 Both linear classes expose a :attr:`precision` string so that a dispatcher can stay agnostic to
-whether the selected experts are INT8 or ternary, while the aggregator consumes a common FP16 output
-contract (``docs/05`` §8.6).
+the bits in play, while the aggregator consumes a common FP16 output contract (``docs/05`` §8.6).
+
+v1's dedicated ternary expert layer is deleted rather than retained as a special case.
+``PrecisionLinear`` given a one-hot ``probs`` vector on the ternary slot reproduces it bit for bit --
+invariant B7, locked by a ``torch.equal`` test -- so keeping both would leave two independent
+definitions of one operator, and the byte-identity guarantee would depend on which one a caller
+happened to import.
 
 Biases are disabled everywhere in MoMQGE (``docs/01`` §8.2): passing ``bias=True`` raises
-``ValueError``.
+``ValueError``. The router is the single documented exception, and it is not quantized.
 """
 
 from __future__ import annotations
@@ -26,16 +32,19 @@ from torch import Tensor
 from torch.nn import Linear, Module, Parameter
 
 from .ste import (
+    PRECISION_CHOICES,
+    UNIFORM_GRIDS,
     _dequantized_int8_weight,
-    _dequantized_ternary,
     act_quant_int8,
     int8_weight_scale,
     int8_weight_ste,
+    precision_branches,
+    precision_mixture,
     ternary_scale,
-    ternary_ste,
+    uniform_weight_scale,
 )
 
-__all__ = ["BitLinear", "Int8Linear", "QuantEmbedding"]
+__all__ = ["Int8Linear", "PrecisionLinear", "QuantEmbedding"]
 
 # Standard deviation of the truncated-normal embedding initialization (docs/02 §13).
 _EMBEDDING_INIT_STD: float = 0.02
@@ -58,16 +67,26 @@ def _reject_bias(bias: bool, class_name: str) -> None:
         )
 
 
-class BitLinear(Linear):
-    """Linear layer with ternary weights (abs-mean, per-tensor) and INT8 per-token activations.
+class PrecisionLinear(Linear):
+    """Linear layer whose weight precision is a *runtime argument*, not a construction choice.
 
-    ``forward`` is ``F.linear(act_quant_int8(x), ternary_ste(self.weight))`` -- the same per-token
-    INT8 activation quantizer is used by :class:`Int8Linear`, so weight precision stays the only
-    difference between the two expert groups (``docs/01`` §8.3).
+    This is the v2 (MoMQGE-LP) expert layer. It keeps one FP32 latent master weight and evaluates
 
-    The ternary symbol carries ``log2(3) ~= 1.585`` bits under the information-theoretic convention
-    and 2 bits under the physical packed (INT2) convention. Neither is realised here: this layer
-    stores an FP32 latent weight and **saves no memory and gains no speed**.
+    ``W_eff = sum_b P(b) * Q_b(W)``   for ``b`` in ``("ternary", "int2", "int4", "int8")``
+
+    inside every forward pass, then runs ``F.linear(act_quant_int8(x), W_eff)``. The old ternary and
+    INT8 expert pools were both special cases of it: passing a one-hot
+    ``probs`` reproduces the corresponding single-level operator bit for bit (invariant B7), so
+    nothing about the quantizers themselves changed.
+
+    **It MUST subclass** ``nn.Linear``**, not** ``nn.Module``. ``MoMQGE._init_weights`` applies
+    ``trunc_normal_(std=0.02)`` to every ``nn.Linear`` in the model, and docs/03 §10.3 requires that
+    init scheme to be identical across precision variants. A plain ``Module`` with a hand-rolled
+    ``normal_(0, 1/sqrt(in))`` would silently start the experts from a different distribution and
+    break the v1 byte-identity guarantee the golden snapshot enforces.
+
+    The activation quantizer is deliberately NOT one of the learned dimensions: it stays per-token
+    INT8 for all four precisions (docs/04 §14.1), so ``probs`` changes only the weight path.
     """
 
     def __init__(
@@ -75,16 +94,19 @@ class BitLinear(Linear):
         in_features: int,
         out_features: int,
         bias: bool = False,
+        *,
         ternary_eps: float = 1e-5,
+        uniform_eps: float = 1e-8,
         act_eps: float = 1e-8,
     ) -> None:
-        """Create a ternary linear layer.
+        """Create a learned-precision linear layer.
 
         Args:
             in_features: Input width ``in``.
             out_features: Output width ``out``.
             bias: MUST be ``False``; ``True`` raises ``ValueError``.
-            ternary_eps: Floor of the abs-mean ternary scale ``alpha``.
+            ternary_eps: Floor of the abs-mean ternary scale.
+            uniform_eps: Floor of the per-output-channel uniform scales.
             act_eps: Floor of the per-token INT8 activation scale.
 
         Raises:
@@ -93,58 +115,114 @@ class BitLinear(Linear):
         _reject_bias(bias, type(self).__name__)
         super().__init__(in_features, out_features, bias=False)
         self.ternary_eps = float(ternary_eps)
+        self.uniform_eps = float(uniform_eps)
         self.act_eps = float(act_eps)
+        # Telemetry-only: records the probability row the last forward consumed.
+        self._last_probs: Tensor | None = None
 
-    def forward(self, x: Tensor) -> Tensor:
-        """Apply the fake-quantized linear map.
+    def forward(self, x: Tensor, probs: Tensor) -> Tensor:
+        """Apply the precision-mixture fake-quantized linear map.
 
         Args:
-            x: Input activations ``[N, in]``, ``[B, T, in]`` or any leading dimensions. The dtype
-                MUST match ``self.weight`` (FP32), or the call MUST happen inside an autocast
-                region (``docs/04`` §5).
+            x: Input activations ``[N, in]``, ``[B, T, in]`` or any leading dimensions. Under
+                autocast it is cast by ``F.linear`` exactly as an unquantized layer would be
+                (``docs/04`` §5).
+            probs: The expert's precision distribution ``[4]``, FP32, normally a softmax row so it
+                sums to 1. A one-hot row selects a single level outright (hard mode).
 
         Returns:
-            Output tensor ``[..., out]``, the same dtype contract as the input.
+            Output tensor ``[..., out]``, the same dtype contract as :class:`Int8Linear`'s.
+
+        Raises:
+            ValueError: If ``probs`` does not hold one entry per precision.
         """
-        return F.linear(act_quant_int8(x, self.act_eps), ternary_ste(self.weight, self.ternary_eps))
+        if probs.numel() != len(PRECISION_CHOICES):
+            raise ValueError(
+                f"probs MUST hold one entry per precision {PRECISION_CHOICES}, got {probs.numel()}"
+            )
+        self._last_probs = probs.detach().reshape(-1).clone()
+        w_eff = precision_mixture(
+            self.weight, probs, ternary_eps=self.ternary_eps, uniform_eps=self.uniform_eps
+        )
+        return F.linear(act_quant_int8(x, self.act_eps), w_eff)
 
-    def dequantized_weight(self) -> Tensor:
-        """Return the quantize-then-dequantize weight **without** the STE trick.
+    def branch_reports(self) -> list[tuple[str, Tensor, Tensor]]:
+        """Return ``(name, dequantized_weight, scale)`` for each of the four branches.
 
-        Used for invariant checking and for offline packing. It is the exact value ``forward``
-        consumes, computed in the same way and from the same scale.
+        Invariant checks MUST consume these detached per-branch tables and never ``W_eff``: the
+        mixture is a dense FP tensor that lies in no level set, so the level-set invariants fail on
+        it by construction (docs/04 §14.5, §14.9).
 
         Returns:
-            The ``[out, in]`` tensor ``alpha * q`` with ``q`` in ``{-1, 0, +1}``, detached.
+            Four tuples in :data:`~momqge.quantization.ste.PRECISION_CHOICES` order. The ternary
+            scale is 0-dim (per-tensor); the other three are ``[out, 1]`` (per-output-channel).
         """
-        return _dequantized_ternary(self.weight, self.ternary_eps)
+        tables = precision_branches(
+            self.weight, ternary_eps=self.ternary_eps, uniform_eps=self.uniform_eps
+        )
+        reports: list[tuple[str, Tensor, Tensor]] = [
+            ("ternary", tables[0], ternary_scale(self.weight, self.ternary_eps))
+        ]
+        for index, name in enumerate(("int2", "int4", "int8"), start=1):
+            qmin, qmax = UNIFORM_GRIDS[name]
+            reports.append(
+                (name, tables[index], uniform_weight_scale(self.weight, qmin, qmax, self.uniform_eps))
+            )
+        return reports
+
+    def weight_scales(self) -> Tensor:
+        """Stack the four branch scales into one ``[4, out, 1]`` tensor for telemetry.
+
+        Returns:
+            The per-branch scales, with the per-tensor ternary scale broadcast to the row shape.
+        """
+        rows = [
+            scale.expand(self.out_features, 1) if scale.dim() == 0 else scale
+            for _, _, scale in self.branch_reports()
+        ]
+        return torch.stack(rows, dim=0)
+
+    def dequantized_weight(self, index: int | None = None) -> Tensor:
+        """Return one branch's quantize-then-dequantized weight, or the effective mixture.
+
+        Args:
+            index: Branch index in ``0..3``. ``None`` returns the raw latent weight's ternary view,
+                matching the method's meaning on the selected branch.
+
+        Returns:
+            The detached ``[out, in]`` FP32 table.
+        """
+        tables = precision_branches(
+            self.weight, ternary_eps=self.ternary_eps, uniform_eps=self.uniform_eps
+        )
+        return tables[0 if index is None else int(index)]
 
     @property
     def precision(self) -> str:
-        """Precision metadata for a precision-agnostic dispatcher (``docs/05`` §8.6).
+        """Selected level name, or ``"soft"`` while the mixture is not one-hot.
 
         Returns:
-            The string ``"ternary"``.
+            ``"unrouted"`` before the first forward, the level name when a one-hot ``probs`` was
+            passed, and ``"soft"`` otherwise.
         """
-        return "ternary"
-
-    def weight_scale(self) -> Tensor:
-        """Return the current abs-mean ternary scale.
-
-        Returns:
-            The 0-dim tensor ``alpha`` derived from the current latent weight, detached.
-        """
-        return ternary_scale(self.weight, self.ternary_eps)
+        probs = self._last_probs
+        if probs is None:
+            return "unrouted"
+        hits = int((probs > 0.5).sum().item())
+        if hits != 1:
+            return "soft"
+        return PRECISION_CHOICES[int(probs.argmax().item())]
 
     def extra_repr(self) -> str:
         """Return a compact ``repr`` that records the quantizer configuration.
 
         Returns:
-            A string describing the layer geometry and precision.
+            A string describing the layer geometry and the three scale floors.
         """
         return (
             f"in_features={self.in_features}, out_features={self.out_features}, bias=False, "
-            f"precision=ternary, ternary_eps={self.ternary_eps}, act_eps={self.act_eps}"
+            f"precision=learned, ternary_eps={self.ternary_eps}, uniform_eps={self.uniform_eps}, "
+            f"act_eps={self.act_eps}"
         )
 
 

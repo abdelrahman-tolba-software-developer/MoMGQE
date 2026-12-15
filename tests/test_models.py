@@ -20,17 +20,26 @@ from momqge.config.schema import (
     TrainingConfig,
 )
 from momqge.models import (
+    MLPRouter,
     MoMQGE,
     CausalSelfAttention,
     MoELayer,
     RMSNorm,
     RoPE,
     SwiGLUExpert,
-    TopKRouter,
     build_model,
+    route,
 )
 
 SEED = 1234
+
+# First-step cross-entropy of `_tiny_cfg()` under `torch.manual_seed(SEED)`, measured on CPU FP32 and
+# reproducible to the last bit across repeats. Re-derived ONCE for v2 (docs/03 §9 anchor protocol): the
+# router grew from 2,560 to 99,978 params per layer, and because `_init_weights` draws from the global
+# RNG in registration order every parameter created after the router shifts. The tolerance is deliberately
+# tight -- this locks the init scheme, not merely "CE is near log V", which the looser assertion above
+# already covers.
+FIRST_LOSS_ANCHOR = 4.170958
 
 
 def _tiny_cfg(
@@ -41,9 +50,10 @@ def _tiny_cfg(
     d_ff: int = 64,
     vocab_size: int = 64,
     context_length: int = 16,
-    precise: int = 2,
-    ternary: int = 3,
+    num_experts: int = 5,
     top_k: int = 2,
+    router_hidden: int = 16,
+    router_hidden_2: int = 16,
 ) -> RunConfig:
     """Build a small-but-valid :class:`RunConfig` for fast model tests.
 
@@ -54,9 +64,10 @@ def _tiny_cfg(
         d_ff: SwiGLU hidden width.
         vocab_size: Vocabulary.
         context_length: Max sequence length.
-        precise: INT8 experts.
-        ternary: Ternary experts.
+        num_experts: Size of the (homogeneous) expert inventory.
         top_k: Experts per token.
+        router_hidden: First MLP-router width; the schema floors it at 16.
+        router_hidden_2: Second MLP-router width.
 
     Returns:
         A resolved run config with the given geometry.
@@ -69,7 +80,12 @@ def _tiny_cfg(
         vocab_size=vocab_size,
         context_length=context_length,
     )
-    moe = MoEConfig(precise_experts=precise, ternary_experts=ternary, top_k=top_k)
+    moe = MoEConfig(
+        num_experts=num_experts,
+        top_k=top_k,
+        router_hidden=router_hidden,
+        router_hidden_2=router_hidden_2,
+    )
     training = TrainingConfig(
         micro_batch_size=16, gradient_accumulation_steps=1, seq_len=context_length
     )
@@ -80,6 +96,11 @@ def _tiny_cfg(
         training=training,
         data=DataConfig(),
     )
+
+
+def _uniform_probs(experts: int) -> torch.Tensor:
+    """Return an ``[experts, 4]`` uniform precision table (the ``alpha = 0`` step-0 state)."""
+    return torch.full((experts, 4), 0.25)
 
 
 def test_rmsnorm_eps_inside_sqrt_and_dtype() -> None:
@@ -143,57 +164,66 @@ def test_attention_rejects_indivisible_heads() -> None:
         CausalSelfAttention(30, 4, quantize=False)
 
 
-def test_router_topk_weights_and_metrics() -> None:
-    """The router selects ``top_k`` experts, renormalized, with telemetry in range (docs/05 §6)."""
+def test_router_returns_raw_logits_and_route_selects() -> None:
+    """The router emits logits; softmax/top-k/renorm happen downstream in :func:`route` (docs/05 §13.1)."""
     torch.manual_seed(SEED)
-    router = TopKRouter(32, num_experts=5, top_k=2, precise_experts=2, input_dtype="fp32")
-    out = router(torch.randn(40, 32))
-    assert out.topk_indices.shape == (40, 2)
-    assert out.topk_weights.shape == (40, 2)
-    assert torch.allclose(out.topk_weights.sum(dim=-1), torch.ones(40), atol=1e-5)
-    assert out.router_probs.shape == (40, 5)
-    assert torch.isfinite(out.aux_loss)
-    # share_precise is an assignment fraction in [0, 1]; null expectation is 2/5.
-    assert 0.0 <= out.metrics["share_precise"] <= 1.0
+    router = MLPRouter(32, num_experts=5, hidden=16, hidden_2=16, input_dtype="fp32")
+    logits = router(torch.randn(40, 32))
+    assert logits.shape == (40, 5)
+    # Raw logits, NOT probabilities: rows must not sum to 1, and the range is unconstrained.
+    assert not torch.allclose(logits.sum(dim=-1), torch.ones(40), atol=1e-6)
+    assert not bool((logits >= 0).all())
+    assert not hasattr(router, "topk_indices")
+
+    selection = route(logits, top_k=2)
+    assert selection.topk_indices.shape == (40, 2)
+    assert selection.topk_weights.shape == (40, 2)
+    assert torch.allclose(selection.topk_weights.sum(dim=-1), torch.ones(40), atol=1e-5)
+    assert torch.allclose(selection.router_probs.sum(dim=-1), torch.ones(40), atol=1e-5)
+    assert selection.router_probs.dtype == torch.float32  # softmax is taken in FP32, never FP16
 
 
-def test_router_rejects_bad_topk() -> None:
-    """The router validates ``top_k`` against the expert count."""
+def test_route_validates_topk() -> None:
+    """``top_k`` is validated against the expert count at selection time, not router build time."""
+    logits = torch.randn(4, 4)
     with pytest.raises(ValueError):
-        TopKRouter(32, num_experts=4, top_k=5)
+        route(logits, top_k=5)
+    with pytest.raises(ValueError):
+        route(logits, top_k=0)
 
 
-def test_expert_param_count_and_precision() -> None:
-    """A SwiGLU expert has ``3 * d * d_ff`` params and the requested quantizer per matrix."""
+def test_expert_param_count_and_precision_argument() -> None:
+    """A SwiGLU expert has ``3 * d * d_ff`` params and takes precision as a forward argument."""
     torch.manual_seed(SEED)
-    int8_expert = SwiGLUExpert(32, 64, "int8")
-    params = sum(p.numel() for p in int8_expert.parameters())
+    expert = SwiGLUExpert(32, 64)
+    params = sum(p.numel() for p in expert.parameters())
     assert params == 3 * 32 * 64  # docs/01 §10: 3 matrices, no bias
     x = torch.randn(10, 32)
-    assert int8_expert(x).shape == (10, 32)
-
-    ternary_expert = SwiGLUExpert(32, 64, "ternary")
-    assert ternary_expert.gate.precision == "ternary"
-    assert int8_expert.gate.precision == "int8"
+    assert expert(x, _uniform_probs(1)[0]).shape == (10, 32)
+    # Precision is no longer a construction-time constant, so a fresh expert reports the soft mixture.
+    assert expert.gate.precision == "soft"
 
 
-def test_expert_rejects_unknown_precision() -> None:
-    """An expert rejects a precision that is neither INT8 nor ternary."""
+def test_expert_rejects_bad_geometry() -> None:
+    """An expert validates its widths (precision is a runtime argument, so nothing to reject there)."""
     with pytest.raises(ValueError):
-        SwiGLUExpert(32, 64, "fp4")  # type: ignore[arg-type]
+        SwiGLUExpert(0, 64)
+    with pytest.raises(ValueError):
+        SwiGLUExpert(32, 0)
 
 
 def test_moe_layer_dispatch_processes_all_tokens() -> None:
     """The MoE returns ``[B, T, d]`` and dispatches every token to ``top_k`` experts (docs/05 §8)."""
     torch.manual_seed(SEED)
-    moe = MoELayer(32, 64, precise_experts=2, ternary_experts=3, top_k=2)
+    moe = MoELayer(32, 64, num_experts=5, top_k=2, router_hidden=16, router_hidden_2=16)
     x = torch.randn(4, 8, 32)
-    out, aux, metrics = moe(x)
+    out, losses, metrics = moe(x, _uniform_probs(5))
     assert out.shape == x.shape
-    assert torch.isfinite(aux)
-    assert "share_precise" in metrics
-    # With 2 of 5 experts precise, a healthy router assigns some tokens to the INT8 pool.
+    assert torch.isfinite(losses.balance) and torch.isfinite(losses.z)
+    # Homogeneous inventory: the two-pool split is gone, so all experts are structurally identical.
     assert len(moe.experts) == 5
+    assert {type(e).__name__ for e in moe.experts} == {"SwiGLUExpert"}
+    assert len({tuple(p.shape for p in e.parameters()) for e in moe.experts}) == 1
 
 
 def test_build_model_shape_and_first_loss_anchor() -> None:
@@ -205,26 +235,38 @@ def test_build_model_shape_and_first_loss_anchor() -> None:
     ids = torch.randint(0, cfg.model.vocab_size, (4, 12))
     model.eval()
     with torch.no_grad():
-        logits, aux, metrics = model(ids)
+        logits, losses, metrics = model(ids)
     assert logits.shape == (4, 12, cfg.model.vocab_size)
     targets = torch.randint(0, cfg.model.vocab_size, (4, 12))
     ce = F.cross_entropy(logits.reshape(-1, cfg.model.vocab_size), targets.reshape(-1))
     assert abs(float(ce) - torch.tensor(float(cfg.model.vocab_size)).log().item()) < 1.5
-    assert torch.isfinite(aux)
-    assert "share_precise" in metrics
+    assert torch.isfinite(losses.balance) and torch.isfinite(losses.z) and torch.isfinite(losses.budget)
+    # The v2 objective's four terms are all reported; `aux_loss` remains as the v1 balance alias.
+    assert "share_high_precision" in metrics and "precision_entropy" in metrics
+    assert metrics["aux_loss"] == pytest.approx(metrics["balance_loss"])
+    # budget_value at the uniform init is exactly E * mean(physical costs) = 5 * 4.0.
+    assert metrics["budget_value"] == pytest.approx(5 * 4.0)
+    # Anchor: seed 1234 -> this CE. Re-derived once for v2 because the router grew 39x, which shifts
+    # every later draw from the global RNG; the expert init distribution itself is unchanged.
+    assert float(ce) == pytest.approx(FIRST_LOSS_ANCHOR, abs=2e-3)
 
 
 def test_model_backprop_updates_router_and_embeddings() -> None:
-    """Gradients reach the router gate and both quantized tables after one backward."""
+    """Gradients reach the router MLP, the controller logits and both quantized tables."""
     torch.manual_seed(SEED)
     model = build_model(_tiny_cfg())
     ids = torch.randint(0, 64, (4, 12))
-    logits, aux, _ = model(ids)
-    (logits.mean() + aux).backward()
+    logits, losses, _ = model(ids)
+    (logits.mean() + losses.balance + losses.z + losses.budget).backward()
     router = model.blocks[0].moe.router
-    assert router.gate.weight.grad is not None
+    assert router.net[0].weight.grad is not None
+    assert router.net[4].bias.grad is not None
     assert model.tok_emb.weight.grad is not None
     assert model.lm_head.weight.grad is not None
+    # The controller's gradient flows ONLY through `probs`; if an STE detached the whole mixture this
+    # assertion fails, which is why it is duplicated here as a model-level guard.
+    assert model.precision.alpha.grad is not None
+    assert model.precision.alpha.grad.abs().sum() > 0
 
 
 def test_model_rejects_overlong_sequence() -> None:

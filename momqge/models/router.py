@@ -1,168 +1,106 @@
-"""Global learned router for the MoMQGE MoE sublayer (docs/05 §6).
+"""The MoMQGE-LP router: an MLP that emits raw expert logits and decides nothing else.
 
-One router per layer selects ``top_k`` experts over the WHOLE expert pool — never per
-group — so an INT8 expert and a ternary expert compete for the same slot (docs/05 §5).
-The expert indices ``0 .. precise_experts-1`` are the INT8 pool and the remaining indices
-are the ternary pool; the router is blind to that split except through the ``share_precise``
-telemetry signal.
+v2 replaces v1's single ``nn.Linear(d, E)`` gate with a three-layer MLP classifier
+(docs/05 §13.1, docs/010 §4)::
 
-Precision contract (docs/01 §9, docs/05 §6):
+    d_model -> 256 -> GELU -> 128 -> GELU -> num_experts
 
-* the router weight is an FP32 latent master weight, and the router *runs* in FP16
-  (``moe.router_precision``);
-* the router input is cast to ``moe.router_input_dtype`` (FP32 in the reference config) so
-  the gating dot-product is not starved of precision before the softmax;
-* the aggregate output precision is FP16 (``moe.aggregation_precision``), enforced by the
-  dispatcher in :mod:`momqge.models.moe`.
+and, just as importantly, **stops the router from deciding anything**. Softmax, the global top-k,
+the gate renormalization, the load-balancing loss and the z-loss all live downstream in
+:mod:`momqge.models.routing`. Splitting them into a different module is not cosmetic: it is the
+structural half of the decoupling requirement. A router that never produces probabilities has no
+way to know -- or to favour -- which expert carries which precision.
 
-Two signals are returned for every call: the raw load-balancing auxiliary loss
-(docs/05 §6.2) and the routing telemetry (``share_precise`` and per-expert fractions) that
-docs/05 §9 requires the training loop to log.
+Bias is deliberately ENABLED on all three linears, which is the one exception to the repo-wide
+"no bias anywhere" rule (docs/01 §8.2). docs/05 §13.1's own parameter arithmetic requires it:
+``99,584 weights + 394 biases = 99,978`` per layer, and 394 = 256 + 128 + E. The router is never
+quantized, so the reason biases were banned -- that every parameter needs an explicit precision
+rule -- does not apply here.
 
-No capacity factor and no token dropping are applied: the reference baseline dispatches
-every token to its selected experts (``moe.capacity_factor`` is ``None``).
+The MLP head runs in **FP32 with autocast disabled**. v1's router ran under autocast in FP16, but
+v2's downstream terms make that unsafe: ``logsumexp`` over the logits feeds ``L_z``, and an FP16
+reduction of a logits vector whose scale can reach ``sqrt(E)`` magnitudes loses the conditioning the
+loss depends on. Widening a 99,978-parameter head is negligible against 3.9M expert parameters.
+
+Parameter count at the reference geometry (``d=256``, ``E=10``): ``256*256 + 256 + 256*128 + 128 +
+128*10 + 10 = 99,978`` per layer, ``399,912`` across four layers -- 39.05x v1's ``256*10 = 2,560``.
 """
 
 from __future__ import annotations
 
-from typing import Dict, NamedTuple
-
 import torch
-import torch.nn.functional as F
 from torch import Tensor, nn
 
-__all__ = ["RouterOutput", "TopKRouter"]
+__all__ = ["MLPRouter"]
 
 
-class RouterOutput(NamedTuple):
-    """The decisions and telemetry produced by one router call.
+class MLPRouter(nn.Module):
+    """Three-layer MLP that maps token activations to per-expert logits.
 
-    Attributes:
-        topk_weights: Normalized gate weights ``[N, top_k]`` for the selected experts,
-            summing to 1 along the expert axis per token.
-        topk_indices: Selected expert ids ``[N, top_k]``.
-        router_probs: Full softmax probabilities ``[N, E]`` over all experts, used for the
-            auxiliary loss.
-        aux_loss: Scalar load-balancing loss ``E * sum_e f_e * P_e`` (docs/05 §6.2),
-            UNWEIGHTED — the training loop multiplies it by ``moe.aux_loss_coefficient``.
-        metrics: Routing telemetry keyed by name, all Python floats.
-    """
+    Shapes: input tokens ``[N, d_model]`` -> raw logits ``[N, E]``.
 
-    topk_weights: Tensor
-    topk_indices: Tensor
-    router_probs: Tensor
-    aux_loss: Tensor
-    metrics: Dict[str, float]
-
-
-class TopKRouter(nn.Module):
-    """Learned single-layer top-k router over a mixed-precision expert pool.
-
-    Shapes: input tokens ``[N, d_model]`` -> ``topk_weights``/``topk_indices`` ``[N, top_k]``.
+    The output is *not* normalized. Nothing in this class sums to one, selects a top-k, or knows
+    the precision of any expert.
     """
 
     def __init__(
         self,
         d_model: int,
         num_experts: int,
-        top_k: int,
         *,
-        precise_experts: int = 0,
+        hidden: int = 256,
+        hidden_2: int = 128,
         input_dtype: str = "fp32",
     ) -> None:
-        """Create the router projection.
+        """Build the router MLP.
 
         Args:
             d_model: Residual-stream width ``d``.
-            num_experts: Total routed experts ``E`` (INT8 pool + ternary pool).
-            top_k: Experts selected per token; ``top_k <= num_experts``.
-            precise_experts: Count of leading INT8 expert indices, used only for the
-                ``share_precise`` metric.
-            input_dtype: Cast the input to this precision before the gate, normally
-                ``"fp32"`` (``moe.router_input_dtype``).
+            num_experts: Output width ``E``, one logit per expert.
+            hidden: Width of the first hidden layer (docs/05 §13.1 fixes 256).
+            hidden_2: Width of the second hidden layer (docs/05 §13.1 fixes 128).
+            input_dtype: Cast applied to the input before the head, normally ``"fp32"``.
 
         Raises:
-            ValueError: If the geometry is inconsistent (``top_k`` out of ``[1, E]``).
+            ValueError: If ``num_experts`` or either hidden width is not positive.
         """
         super().__init__()
         if num_experts <= 0:
             raise ValueError(f"num_experts MUST be positive, got {num_experts}")
-        if not 1 <= top_k <= num_experts:
-            raise ValueError(f"top_k MUST be in [1, num_experts], got top_k={top_k}, E={num_experts}")
+        if hidden <= 0 or hidden_2 <= 0:
+            raise ValueError(
+                f"router hidden widths MUST be positive, got {hidden} and {hidden_2}"
+            )
         self.d_model = int(d_model)
         self.num_experts = int(num_experts)
-        self.top_k = int(top_k)
-        self.precise_experts = int(precise_experts)
+        self.hidden = int(hidden)
+        self.hidden_2 = int(hidden_2)
         self.input_dtype = input_dtype
-        self.gate = nn.Linear(self.d_model, self.num_experts, bias=False)
+        # Named `net`, not `gate`: `gate` was the single Linear of v1, and every consumer that
+        # reached for `router.gate` was reading a router that had already made a decision.
+        self.net = nn.Sequential(
+            nn.Linear(self.d_model, self.hidden),
+            nn.GELU(),
+            nn.Linear(self.hidden, self.hidden_2),
+            nn.GELU(),
+            nn.Linear(self.hidden_2, self.num_experts),
+        )
 
-    def forward(self, x: Tensor) -> RouterOutput:
-        """Route ``N`` tokens to ``top_k`` experts and compute the load-balancing signal.
+    def forward(self, x: Tensor) -> Tensor:
+        """Return the raw expert logits for ``x``.
 
         Args:
             x: Flattened token activations ``[N, d_model]``.
 
         Returns:
-            A :class:`RouterOutput`. ``aux_loss`` is differentiable through ``router_probs``
-            so it contributes a gradient to the router weights.
+            A ``[N, E]`` FP32 tensor of unnormalized scores. Differentiable end to end; this is the
+            only tensor the router exposes, so ``L_z`` (which needs pre-softmax logits) and the
+            softmax/top-k (which need to happen downstream) both receive exactly what they require
+            from one return value, with no stateful side channel on the module.
         """
         gate_in = x.to(_dtype_from_name(self.input_dtype, x.device))
-        logits = self.gate(gate_in)  # runs under autocast in FP16 (docs/01 §9)
-        router_probs = F.softmax(logits.float(), dim=-1)  # softmax in FP32 for stability
-
-        topk_probs, topk_indices = torch.topk(router_probs, self.top_k, dim=-1)
-        # Renormalize the selected gates so they sum to 1 per token (docs/05 §6.1); the
-        # denominator is clamped to stay finite for a degenerate all-zero selection.
-        topk_weights = topk_probs / topk_probs.sum(dim=-1, keepdim=True).clamp(min=1e-9)
-
-        aux_loss, metrics = self._load_balance(router_probs, topk_indices)
-        return RouterOutput(
-            topk_weights=topk_weights,
-            topk_indices=topk_indices,
-            router_probs=router_probs,
-            aux_loss=aux_loss,
-            metrics=metrics,
-        )
-
-    def _load_balance(
-        self, router_probs: Tensor, topk_indices: Tensor
-    ) -> tuple[Tensor, Dict[str, float]]:
-        """Compute the auxiliary loss and routing telemetry (docs/05 §6.2, §9).
-
-        ``L_balance = E * sum_e f_e * P_e`` where ``f_e`` is the fraction of tokens for which
-        expert ``e`` was selected in the top-k and ``P_e`` is the mean router probability
-        assigned to ``e``. Minimizing it drives the load ``f`` toward uniform while the
-        ``P`` factor keeps the term differentiable for the router.
-
-        Args:
-            router_probs: Full softmax probabilities ``[N, E]``.
-            topk_indices: Selected expert ids ``[N, top_k]``.
-
-        Returns:
-            ``(aux_loss, metrics)``. ``metrics`` contains ``share_precise`` (the fraction of
-            token-expert assignments that landed on the INT8 pool), ``max_violation`` (how far
-            the busiest expert exceeds the uniform-load reference), and ``aux_loss``.
-        """
-        n_tokens = router_probs.size(0)
-        # f_e: per-expert dispatch fraction over all token slots, sums to 1 (docs/05 §6.2).
-        counts = F.one_hot(topk_indices, num_classes=self.num_experts).sum(dim=(0, 1)).float()
-        dispatch_fraction = counts / max(float(n_tokens * self.top_k), 1.0)
-        # P_e: mean soft probability, differentiable.
-        mean_prob = router_probs.mean(dim=0)
-        aux_loss = self.num_experts * torch.sum(dispatch_fraction * mean_prob)
-
-        with torch.no_grad():
-            # f_e already sums to 1 over experts, so the null expectation of the precise-pool
-            # share is precise_experts / num_experts (0.2 for 2-of-10), docs/05 §9.
-            share_precise = float(dispatch_fraction[: self.precise_experts].sum().item())
-            uniform = 1.0 / self.num_experts
-            max_violation = float((dispatch_fraction.max() - uniform).item())
-            metrics = {
-                "share_precise": share_precise,
-                "max_violation": max_violation,
-                "aux_loss": float(aux_loss.item()),
-            }
-        return aux_loss, metrics
+        with torch.autocast(device_type=gate_in.device.type, enabled=False):
+            return self.net(gate_in.float())
 
 
 def _dtype_from_name(name: str, device: torch.device) -> torch.dtype:

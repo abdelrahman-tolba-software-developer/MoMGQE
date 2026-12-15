@@ -7,19 +7,20 @@ Two different questions are answered here and MUST NOT be conflated:
 * **Active parameters per token** — the subset a single token's forward pass touches
   (docs/01 §10.6).
 
-Bit budgets are reported under one explicitly named convention at a time. The
-information-theoretic figure (``log2(3) ≈ 1.585`` bits per ternary symbol) and the
-physical packed figure (INT2 = 2 bits per ternary symbol) are different quantities and
-MUST NOT be mixed into a single number (docs/04 §9.1).
+Bit budgets are reported under BOTH conventions side by side and never merged into one figure. The
+information-theoretic figure (``log2(3) ~ 1.585`` bits per ternary symbol) and the physical packed
+figure (INT2 = 2 bits per ternary symbol) are different quantities, and docs/04 §14.7 forbids mixing
+them inside a single number -- so a caller that prints one of these must name the convention it used.
 """
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Iterable, Sequence
 
-from torch import nn
+from torch import Tensor, nn
 
 from momqge.config.schema import RunConfig
+from momqge.quantization.ste import PRECISION_CHOICES, PRECISION_COSTS_THEORETICAL
 
 __all__ = [
     "active_parameters_per_token",
@@ -28,7 +29,7 @@ __all__ = [
     "parameter_breakdown",
 ]
 
-# Physical storage width of an INT8 expert weight: 8 bits, no ambiguity.
+# Physical storage width of an int8 expert weight: 8 bits, no ambiguity.
 _INT8_BITS = 8.0
 # Nominal width of a four-bit expert weight (variant B).
 _FOUR_BIT_BITS = 4.0
@@ -80,26 +81,34 @@ def parameter_breakdown(model: nn.Module) -> dict[str, int]:
 def active_parameters_per_token(cfg: RunConfig) -> dict[str, int]:
     """Return the per-token active parameter counts documented in docs/01 §10.6.
 
-    Per layer the active set is shared attention (``4 * d * d`` for Q, K, V, O) plus the
-    router (``d * E``) plus the ``k`` selected experts (``k * 3 * d * df`` for SwiGLU).
-    The embedding lookup is a gather, so only ``~d`` values are touched per token, while
-    the untied LM head (``V * d``) is fully active at the output.
+    Per layer the active set is shared attention (``4 * d * d`` for Q, K, V, O) plus the MLP router
+    (``d*h1 + h1 + h1*h2 + h2 + h2*E + E``) plus the ``k`` selected experts (``k * 3 * d * df`` for
+    SwiGLU). The embedding lookup is a gather, so only ``~d`` values are touched per token, while the
+    untied LM head (``V * d``) is fully active at the output.
+
+    v1 counted the router as ``d * E`` = 2,560. The v2 MLP router is 99,978 per layer at the reference
+    geometry -- 39x larger, and now a visible share of the active set rather than a rounding error.
 
     Args:
         cfg: The resolved run configuration.
 
     Returns:
-        A mapping with the keys ``per_layer``, ``total_layers``, ``embedding_gather``,
-        ``lm_head``, and ``total_active``. ``total_active`` adds the gather and the head
-        to ``total_layers``; it is an accounting convenience, not a single fused tensor.
+        A mapping with the keys ``per_layer``, ``total_layers``, ``embedding_gather``, ``lm_head``,
+        ``router_per_layer`` and ``total_active``. ``total_active`` adds the gather and the head to
+        ``total_layers``; it is an accounting convenience, not a single fused tensor. The controller's
+        ``E * 4`` logits are deliberately absent: they are read once per step to build ``probs`` and do
+        not scale with tokens.
     """
     d = cfg.model.d_model
     d_ff = cfg.model.d_ff
     num_experts = cfg.moe.num_experts
     top_k = cfg.moe.top_k
+    hidden = cfg.moe.router_hidden
+    hidden_2 = cfg.moe.router_hidden_2
 
     attention = 4 * d * d
-    router = d * num_experts
+    # Three linear layers, each with a bias: (in*out + out).
+    router = (d * hidden + hidden) + (hidden * hidden_2 + hidden_2) + (hidden_2 * num_experts + num_experts)
     experts = top_k * 3 * d * d_ff
     per_layer = attention + router + experts
     total_layers = per_layer * cfg.model.n_layers
@@ -111,62 +120,91 @@ def active_parameters_per_token(cfg: RunConfig) -> dict[str, int]:
         "total_layers": total_layers,
         "embedding_gather": embedding_gather,
         "lm_head": lm_head,
+        "router_per_layer": router,
         "total_active": total_layers + embedding_gather + lm_head,
     }
 
 
 def bit_budget(
     cfg: RunConfig,
-    convention: Literal["physical", "theoretical"] = "physical",
+    precision_probs: Tensor | Sequence[Sequence[float]] | None = None,
 ) -> dict[str, float]:
-    """Return the per-weight-position expert bit budget under one named convention.
+    """Return the expert bit budget under BOTH cost conventions, side by side.
 
-    ``physical`` counts a ternary symbol as ``quantization.ternary_packed_bits`` bits
-    (INT2 = 2 bits, the real container); ``theoretical`` counts it as
-    ``quantization.ternary_nominal_bits`` bits (``log2(3) ≈ 1.585``, an information-rate
-    lower bound). These are different quantities and MUST NOT be mixed into a single
-    number; report one convention at a time (docs/04 §9.1, docs/08 §7.3).
+    Precision is learned, so the budget is a function of the controller's ``[E, 4]`` distribution
+    rather than of a configured pool split. ``sum_e P(.|e) . costs`` is the SOFT (pre-hardening)
+    expectation; after Stage-4 hardening ``P`` is one-hot and the same expression returns the exact
+    realized cost, which is why one code path serves both stages.
 
-    INT8 experts count 8 bits per weight under both conventions, because INT8 storage
-    really is 8 bits wide.
+    docs/04 §14.7: the physical vector ``[2, 2, 4, 8]`` counts the container a ternary symbol sits in,
+    while the theoretical vector ``[1.585, 2, 4, 8]`` counts its information content. The two answer
+    different questions and MUST NOT be combined, so both are returned and the caller names the one it
+    reports. With no learned distribution available the uniform ``alpha = 0`` init is used, i.e. each
+    expert at ``softmax(0) = 0.25`` over the four levels.
 
     Args:
         cfg: The resolved run configuration.
-        convention: Which ternary convention to apply.
+        precision_probs: The controller's ``[E, 4]`` probabilities. ``None`` uses the uniform
+            step-0 distribution, which is the honest pre-training figure.
 
     Returns:
-        A mapping with:
-
-        * ``budget`` — total bit-units per weight position of the configured expert pool;
-        * ``precise_bit_units`` / ``ternary_bit_units`` — the two contributions;
-        * ``precise_bits_per_weight`` / ``ternary_bits_per_weight`` — the per-weight
-          figures used, which disclose the convention numerically;
-        * ``all_ternary_experts`` — the all-ternary expert count that would match
-          ``budget`` under the same convention;
-        * ``all_4bit_experts`` — the all-4-bit expert count that would match ``budget``.
+        A mapping with ``num_experts``, the two ``costs_*`` vectors serialized, ``budget_physical`` and
+        ``budget_theoretical`` for the pool, the matching ``bits_per_weight_physical`` /
+        ``bits_per_weight_theoretical`` averages, ``budget_target``, ``budget_gap_physical``, and the
+        ``all_experts_*`` equivalent-pool counts computed PER CONVENTION so an equivalent-count claim
+        always states which convention it belongs to.
 
     Raises:
-        ValueError: If ``convention`` is not ``"physical"`` or ``"theoretical"``.
+        ValueError: If ``precision_probs`` is not shaped ``[E, 4]``.
     """
-    if convention == "physical":
-        ternary_bits = float(cfg.quantization.ternary_packed_bits)
-    elif convention == "theoretical":
-        ternary_bits = float(cfg.quantization.ternary_nominal_bits)
-    else:
-        raise ValueError(
-            f"convention MUST be 'physical' or 'theoretical', got {convention!r}"
-        )
+    num_experts = int(cfg.moe.num_experts)
+    costs_physical = tuple(float(cost) for cost in cfg.moe.precision_costs)
+    costs_theoretical = tuple(float(cost) for cost in PRECISION_COSTS_THEORETICAL)
 
-    precise_units = cfg.moe.precise_experts * _INT8_BITS
-    ternary_units = cfg.moe.ternary_experts * ternary_bits
-    budget = precise_units + ternary_units
+    if precision_probs is None:
+        weights: list[list[float]] = [[1.0 / len(PRECISION_CHOICES)] * len(PRECISION_CHOICES)] * num_experts
+    else:
+        # Normalized to plain rows rather than rebuilt as a tensor: this module reports numbers and
+        # must not allocate device storage to do it.
+        weights = (
+            precision_probs.detach().float().tolist()
+            if isinstance(precision_probs, Tensor)
+            else [[float(value) for value in row] for row in precision_probs]
+        )
+        if not weights or any(len(row) != len(PRECISION_CHOICES) for row in weights):
+            raise ValueError(
+                f"precision_probs MUST be [E, {len(PRECISION_CHOICES)}], got a "
+                f"{len(weights)}x{sorted({len(row) for row in weights})} structure"
+            )
+        if len(weights) != num_experts:
+            raise ValueError(
+                f"precision_probs covers {len(weights)} experts but config has num_experts={num_experts}"
+            )
+
+    def _total(costs: Iterable[float]) -> float:
+        row = tuple(costs)
+        return float(sum(sum(p * c for p, c in zip(probs_row, row)) for probs_row in weights))
+
+    budget_physical = _total(costs_physical)
+    budget_theoretical = _total(costs_theoretical)
 
     return {
-        "budget": budget,
-        "precise_bit_units": precise_units,
-        "ternary_bit_units": ternary_units,
-        "precise_bits_per_weight": _INT8_BITS,
-        "ternary_bits_per_weight": ternary_bits,
-        "all_ternary_experts": budget / ternary_bits,
-        "all_4bit_experts": budget / _FOUR_BIT_BITS,
+        "num_experts": float(num_experts),
+        # The vectors themselves, in PRECISION_CHOICES order, so a reader can tell which convention a
+        # number belongs to without already knowing the schema.
+        "costs_physical": [float(cost) for cost in costs_physical],
+        "costs_theoretical": [float(cost) for cost in costs_theoretical],
+        "budget_physical": budget_physical,
+        "budget_theoretical": budget_theoretical,
+        "bits_per_weight_physical": budget_physical / num_experts,
+        "bits_per_weight_theoretical": budget_theoretical / num_experts,
+        "budget_target": float(cfg.moe.precision_budget_target),
+        "budget_gap_physical": budget_physical - float(cfg.moe.precision_budget_target),
+        # Equivalent fixed-precision pools, one row per convention: never compare a physical
+        # equivalent against a theoretical budget. Naming them `all_experts_<level>` rather than
+        # `all_<level>_experts` keeps the v1 two-pool vocabulary out of the v2 key space entirely.
+        "all_experts_ternary_physical": budget_physical / costs_physical[0],
+        "all_experts_ternary_theoretical": budget_theoretical / costs_theoretical[0],
+        "all_experts_int4": budget_physical / _FOUR_BIT_BITS,
+        "all_experts_int8": budget_physical / _INT8_BITS,
     }

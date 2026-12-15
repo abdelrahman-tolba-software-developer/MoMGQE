@@ -1,19 +1,27 @@
-"""The MoMQGE QAT training loop skeleton (docs/03 §9).
+"""The MoMQGE-LP QAT training loop skeleton (docs/03 §9, §14.4-§14.7).
 
 One optimizer step performs, in order (docs/03 §9.1):
 
-1. forward under FP16 autocast, producing logits, the summed raw load-balancing loss, and
-   routing telemetry;
-2. the combined loss ``CE + lambda_balance * L_balance``;
+1. forward under FP16 autocast, producing logits, the three raw auxiliary terms, and telemetry;
+2. the combined loss ``CE + lambda_balance * L_balance + lambda_z * L_z + lambda_budget * L_budget``
+   (docs/03 §14.4);
 3. ``backward`` with dynamic loss scaling (FP16 gradients underflow near 6e-8, so the loss is
    scaled before ``backward`` — docs/04 §4);
 4. un-scale and a single global-norm gradient clip (docs/03 §8);
-5. an AdamW update of the FP32 latent master weights (never the quantized values, docs/03 §6.4);
-6. the invariant assertions and telemetry the protocol requires (docs/03 §11.1, docs/04 §8.5).
+5. an AdamW update of the FP32 latent master weights (never the quantized values, docs/03 §6.4),
+   with the controller's ``alpha`` in its own zero-decay group (docs/03 §14.6);
+6. the invariant assertions and telemetry the protocol requires (docs/03 §11.1, docs/04 §8.5, §14.5).
 
 Gradient accumulation is supported so a small micro-batch can realize the documented global
 batch. The loop is deliberately device-generic: the loss scaler is only enabled on CUDA +
 FP16, because CPU/MPS autocast has no underflow to protect against.
+
+**Host synchronization is rationed.** Every ``.item()`` stalls the CPU until the device queue drains,
+and v2 adds roughly thirty telemetry reductions per forward on top of v1's twelve. The model therefore
+returns its per-layer numbers as on-device 0-dim tensors and transfers them once; this file likewise
+bundles the five loss scalars into a single transfer instead of five. The stage policy is *not* here:
+:meth:`Trainer.set_precision_stage` is a lever that a driver script pulls, so that the Stage 1-4
+curriculum stays out of the library (docs/01 §13.6 D5-D8).
 
 This is a *skeleton*: it consumes an iterable of ``(inputs, targets)`` batches and knows
 nothing about token packing or the dataset, so it is directly testable on synthetic batches
@@ -31,7 +39,7 @@ from torch import nn
 
 from momqge.config.schema import RunConfig
 from momqge.quantization.invariants import check_all_invariants
-from momqge.quantization.layers import BitLinear, Int8Linear
+from momqge.quantization.layers import Int8Linear, PrecisionLinear
 from momqge.training.checkpoint import load_checkpoint as _load_checkpoint
 from momqge.training.checkpoint import save_checkpoint as _save_checkpoint
 from momqge.training.loss import combined_loss
@@ -46,7 +54,7 @@ _LOGGER = get_logger(__name__)
 
 
 class Trainer:
-    """Owns the optimizer, schedule, loss scaler, and step logic for one MoMQGE run."""
+    """Owns the optimizer, schedule, loss scaler, and step logic for one MoMQGE-LP run."""
 
     def __init__(self, cfg: RunConfig, model: nn.Module) -> None:
         """Move the model to the resolved device and build the training state.
@@ -65,7 +73,12 @@ class Trainer:
         self.base_lr = float(cfg.training.optim.lr)
         self.min_lr = float(cfg.training.optim.lr) * float(cfg.training.optim.min_lr_ratio)
         self.max_norm = float(cfg.training.optim.grad_clip_max_norm)
-        self.lambda_balance = float(cfg.moe.aux_loss_coefficient)
+        # Three coefficients, three terms (docs/03 §14.4). `balance_coefficient` is v1's single
+        # auxiliary coefficient, renamed: with three auxiliary terms, "aux" no longer identifies
+        # which one a value weights.
+        self.lambda_balance = float(cfg.moe.balance_coefficient)
+        self.lambda_z = float(cfg.moe.z_coefficient)
+        self.lambda_budget = float(cfg.moe.budget_coefficient)
         self.grad_accum = max(int(cfg.training.gradient_accumulation_steps), 1)
         self.global_step = 0
 
@@ -96,23 +109,49 @@ class Trainer:
             targets: Next-token ids ``[B, T]``.
 
         Returns:
-            Per-micro-batch metrics: ``loss``, ``ce``, ``aux_loss`` and the routing telemetry.
+            Per-micro-batch metrics: the four UNWEIGHTED terms plus the total, and the routing and
+            precision telemetry. Every term is reported raw rather than only weighted, so a lambda can
+            be retuned from a finished run's log instead of by rerunning it (docs/03 §7.5).
         """
         inputs = inputs.to(self.device)
         targets = targets.to(self.device)
         with autocast_context(self.device, self.cfg.training.amp_dtype):
-            logits, raw_aux, routing_metrics = self.model(inputs)
+            logits, losses, model_metrics = self.model(inputs)
             out = combined_loss(
-                logits, targets, raw_aux, self.lambda_balance, ignore_index=self._pad_id()
+                logits,
+                targets,
+                losses,
+                lambda_balance=self.lambda_balance,
+                lambda_z=self.lambda_z,
+                lambda_budget=self.lambda_budget,
+                ignore_index=self._pad_id(),
             )
         scaled = out.total / self.grad_accum
         self.scaler.scale(scaled).backward()
+        # One host transfer for the five loss scalars: `torch.stack(...).tolist()` synchronizes once,
+        # five separate `.item()` calls would synchronize five times.
+        total, ce, balance, z, budget = torch.stack(
+            [
+                out.total.detach().reshape(()),
+                out.ce.detach().reshape(()),
+                out.balance.detach().reshape(()),
+                out.z.detach().reshape(()),
+                out.budget.detach().reshape(()),
+            ]
+        ).tolist()
         step_metrics: Dict[str, float] = {
-            "loss": float(out.total.detach()),
-            "ce": float(out.ce.detach()),
-            "aux_loss": float(out.aux_loss.detach()),
+            "loss": total,
+            "ce": ce,
+            # The RAW terms, per plan §10: lambda_z / lambda_budget are placeholder values under
+            # study, so a sweep must be able to re-weight them from an existing run's logs.
+            "balance": balance,
+            "z": z,
+            "budget": budget,
+            # v1 logged the WEIGHTED balance contribution under this key, so the alias keeps the
+            # weighting to stay dashboard-compatible (docs/05 §9).
+            "aux_loss": self.lambda_balance * balance,
         }
-        step_metrics.update({f"routing_{k}": v for k, v in routing_metrics.items()})
+        step_metrics.update({f"routing_{k}": float(v) for k, v in model_metrics.items()})
         return step_metrics
 
     def optimizer_step(self) -> Dict[str, float]:
@@ -187,34 +226,98 @@ class Trainer:
         return steps_done
 
     def check_invariants(self, tol: Optional[float] = None) -> None:
-        """Assert the fake-quant invariants on every quantized weight in the model.
+        """Assert the fake-quant invariants on every quantized weight branch in the model.
 
-        Walks :class:`~momqge.quantization.layers.BitLinear` and
-        :class:`~momqge.quantization.layers.Int8Linear` modules and checks the dequantized
-        weight against its scale (invariants A1-A5, docs/04 §8.5). Called inside the loop in
-        debug/short runs; a no-op when the model has no quantized layers.
+        Two walks, because the two layers have different shapes:
+
+        * :class:`~momqge.quantization.layers.Int8Linear` (the attention projections) exposes one
+          INT8 weight table and is checked exactly as in v1, so the byte-identical path keeps being
+          asserted by the same code that asserted it before (docs/04 §14.4);
+        * :class:`~momqge.quantization.layers.PrecisionLinear` exposes FOUR tables through
+          :meth:`branch_reports`, each with its own ``qmin``/``qmax``, and each is asserted on its own.
+
+        **The branches are asserted, never the mixture.** ``W_eff = sum_b P_b Q_b(W)`` is a dense FP32
+        tensor whose values lie in no level set at all, so applying A1/A2 to it fails by construction
+        (docs/04 §14.5). Only in hard mode, where the mixture degenerates to a single one-hot branch,
+        does ``W_eff`` itself become a grid value -- and there the branch check is the same check.
 
         Args:
-            tol: Optional explicit grid tolerance; ``None`` uses the dtype-derived default.
+            tol: Optional explicit grid tolerance; ``None`` uses each dtype-derived default. Ternary
+                always keeps ``0.0``: docs/04 §8.5 makes A1 a zero-slack assertion, and it is the one
+                invariant that a scale-drift bug cannot survive.
 
         Raises:
-            AssertionError: If any quantized weight violates its invariant.
+            AssertionError: If any quantized branch violates its invariant.
         """
         quant_cfg = self.cfg.quantization
         checked = 0
         for module in self.model.modules():
-            if isinstance(module, (BitLinear, Int8Linear)):
-                kwargs: Dict[str, object] = {}
-                if isinstance(module, Int8Linear):
-                    kwargs["qmin"] = quant_cfg.int8_weight_qmin
-                    kwargs["qmax"] = quant_cfg.int8_weight_qmax
+            if isinstance(module, Int8Linear):
+                kwargs: Dict[str, object] = {
+                    "qmin": quant_cfg.int8_weight_qmin,
+                    "qmax": quant_cfg.int8_weight_qmax,
+                }
                 if tol is not None:
                     kwargs["tol"] = tol
                 check_all_invariants(
-                    module.dequantized_weight(), module.weight_scale(), module.precision, **kwargs
+                    module.dequantized_weight(), module.weight_scale(), "int8", **kwargs
                 )
                 checked += 1
-        _LOGGER.debug("checked quantization invariants on %d layers", checked)
+            elif isinstance(module, PrecisionLinear):
+                for name, w_hat, scale in module.branch_reports():
+                    kwargs = {} if tol is None else {"tol": tol}
+                    check_all_invariants(w_hat, scale, name, **kwargs)
+                    checked += 1
+        _LOGGER.debug("checked quantization invariants on %d branches", checked)
+
+    def set_precision_stage(
+        self, *, hard: Optional[bool] = None, temperature: Optional[float] = None
+    ) -> None:
+        """Move the precision controller along the docs/03 §14.6 stage ladder.
+
+        This is the whole stage machinery v2 ships: two mutable attributes on the controller and a
+        driver that decides when to change them. There is deliberately no stage enum, no state machine
+        and no config field, because the *policy* (when to anneal ``tau``, when to harden) belongs to
+        the run driver, not to the library.
+
+        Args:
+            hard: Set ``PrecisionController.hard``; ``None`` leaves it alone. ``True`` switches the
+                mixture to a one-hot selection, after which only the chosen branch is evaluated and
+                the other three entries of ``alpha`` stop receiving gradient (docs/05 §13.10) -- that
+                is expected, not a bug to fix.
+            temperature: Set ``PrecisionController.tau``; ``None`` leaves it alone. Lowering it sharpens
+                the soft mixture. It MUST stay positive.
+
+        Raises:
+            ValueError: If ``temperature`` is not positive.
+        """
+        controller = getattr(self.model, "precision", None)
+        if controller is None:
+            raise ValueError(
+                "this model has no `precision` controller, so it has no precision stage to set"
+            )
+        if temperature is not None:
+            if temperature <= 0:
+                raise ValueError(f"temperature MUST be > 0, got {temperature}")
+            controller.tau = float(temperature)
+        if hard is not None:
+            controller.hard = bool(hard)
+
+    def precision_stage(self) -> Dict[str, object]:
+        """Report the controller's current stage settings.
+
+        Returns:
+            ``{"hard", "temperature", "selected"}`` -- the two runtime flags plus the level name each
+            expert's argmax currently selects.
+        """
+        controller = getattr(self.model, "precision", None)
+        if controller is None:
+            return {"hard": False, "temperature": 0.0, "selected": []}
+        return {
+            "hard": bool(controller.hard),
+            "temperature": float(controller.tau),
+            "selected": controller.selected_names(),
+        }
 
     def save_checkpoint(
         self,
@@ -260,21 +363,26 @@ class Trainer:
     def evaluate(
         self, batches: Iterable[Tuple[torch.Tensor, torch.Tensor]], max_batches: int = 50
     ) -> Dict[str, float]:
-        """Compute held-out cross-entropy, perplexity, and routing telemetry (docs/08 §4).
+        """Compute held-out cross-entropy, perplexity, and routing/precision telemetry.
 
         Args:
             batches: An iterable of ``(inputs, targets)`` validation micro-batches.
             max_batches: Cap on how many batches to score.
 
         Returns:
-            ``{"val_loss", "val_ce", "val_ppl", "aux_loss"}`` plus averaged ``routing_*``
-            metrics. ``val_ppl`` is ``exp(val_ce)``.
+            ``{"val_loss", "val_ce", "val_ppl", "balance", "z", "budget"}`` -- the last three RAW and
+            unweighted (plan §10) -- plus averaged ``routing_*`` telemetry and the precision-controller
+            readings ``precision_entropy``, ``alpha_drift`` and ``budget_value`` under their own names
+            (docs/05 §13.9, docs/03 §14.7). ``val_ppl`` is ``exp(val_ce)``. ``aux_loss`` keeps v1's
+            meaning: the WEIGHTED balance contribution.
         """
         self.model.eval()
         n = 0
         ce_sum = 0.0
         loss_sum = 0.0
-        aux_sum = 0.0
+        balance_sum = 0.0
+        z_sum = 0.0
+        budget_sum = 0.0
         routing: Dict[str, float] = {}
         for inputs, targets in batches:
             if n >= max_batches:
@@ -282,13 +390,31 @@ class Trainer:
             inputs = inputs.to(self.device)
             targets = targets.to(self.device)
             with autocast_context(self.device, self.cfg.training.amp_dtype):
-                logits, raw_aux, metrics = self.model(inputs)
+                logits, losses, metrics = self.model(inputs)
                 out = combined_loss(
-                    logits, targets, raw_aux, self.lambda_balance, ignore_index=self._pad_id()
+                    logits,
+                    targets,
+                    losses,
+                    lambda_balance=self.lambda_balance,
+                    lambda_z=self.lambda_z,
+                    lambda_budget=self.lambda_budget,
+                    ignore_index=self._pad_id(),
                 )
-            ce_sum += float(out.ce)
-            loss_sum += float(out.total)
-            aux_sum += float(out.aux_loss)
+            # One transfer for the five scalars, then the already-transferred telemetry dict.
+            scalars = torch.stack(
+                [
+                    out.total.detach().reshape(()),
+                    out.ce.detach().reshape(()),
+                    losses.balance.detach().reshape(()),
+                    losses.z.detach().reshape(()),
+                    losses.budget.detach().reshape(()),
+                ]
+            ).tolist()
+            loss_sum += scalars[0]
+            ce_sum += scalars[1]
+            balance_sum += scalars[2]
+            z_sum += scalars[3]
+            budget_sum += scalars[4]
             for key, value in metrics.items():
                 routing[key] = routing.get(key, 0.0) + float(value)
             n += 1
@@ -299,9 +425,19 @@ class Trainer:
             "val_loss": loss_sum / n,
             "val_ce": ce,
             "val_ppl": math.exp(min(ce, 50.0)),
-            "aux_loss": aux_sum / n,
+            "balance": balance_sum / n,
+            "z": z_sum / n,
+            "budget": budget_sum / n,
+            # v1's key carried the WEIGHTED contribution, exactly as in `training_step`.
+            "aux_loss": self.lambda_balance * balance_sum / n,
         }
         result.update({f"routing_{k}": v / n for k, v in routing.items()})
+        # docs/03 §14.7 names these three readings as the eval-time evidence that the controller is
+        # doing something, so they are returned under their own names as well as the `routing_*`
+        # mirror. They are model-level scalars, so averaging them across batches is meaningful.
+        for key in ("precision_entropy", "alpha_drift", "budget_value"):
+            if key in routing:
+                result[key] = routing[key] / n
         return result
 
     def _pad_id(self) -> Optional[int]:

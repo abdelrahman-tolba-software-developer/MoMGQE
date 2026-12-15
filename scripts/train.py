@@ -12,6 +12,14 @@ to the trained tokenizer -> build model + :class:`Trainer` -> optional resume ->
 periodic validation, JSONL telemetry, and checkpoints -> write the final checkpoint and the run
 manifest.
 
+The precision-stage curriculum is a DRIVER concern, so it is expressed as flags rather than config:
+
+    python3 scripts/train.py --steps 5000 --temperature 2.0 --temperature-final 0.5 --hard-at-step 4000
+
+anneals ``tau`` from 2.0 to 0.5 across the first 4000 optimizer steps and then switches the expert
+mixture to one-hot selection (Stage 4). The library only offers
+``Trainer.set_precision_stage(hard=..., temperature=...)``.
+
 This is an application-layer script, so importing ``torch`` here is expected; the package root
 ``momqge`` stays torch-free.
 """
@@ -70,6 +78,14 @@ def _parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--eval-batches", type=int, default=20, help="validation batches per eval")
     parser.add_argument("--checkpoint-interval", type=int, default=None, help="steps between checkpoints")
     parser.add_argument("--dry-run", action="store_true", help="train on random tokens; no data/tokenizer needed")
+    # Precision-stage policy lives HERE, not in the library (docs/03 §14.6, plan decision 8): the
+    # trainer only exposes `set_precision_stage(hard=..., temperature=...)`.
+    parser.add_argument("--hard-at-step", type=int, default=None, metavar="N",
+                        help="switch the precision mixture to one-hot selection at optimizer step N (Stage 4)")
+    parser.add_argument("--temperature", type=float, default=None, metavar="TAU",
+                        help="initial softmax temperature of the precision controller (overrides moe.precision_temperature)")
+    parser.add_argument("--temperature-final", type=float, default=None, metavar="TAU",
+                        help="anneal temperature linearly to this value by --hard-at-step (or by the last step)")
     return parser.parse_args(argv)
 
 
@@ -155,6 +171,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         overrides.append(f"training.max_steps={args.steps}")
     if args.device is not None:
         overrides.append(f"training.device={args.device}")
+    # The initial tau is config (it is the controller's construction argument), so it goes through
+    # the override path and lands in the manifest's resolved_config; the anneal is runtime policy.
+    if args.temperature is not None:
+        if args.temperature <= 0:
+            raise SystemExit(f"--temperature MUST be > 0, got {args.temperature}")
+        overrides.append(f"moe.precision_temperature={args.temperature}")
+    if args.temperature_final is not None and args.temperature_final <= 0:
+        raise SystemExit(f"--temperature-final MUST be > 0, got {args.temperature_final}")
+    if args.hard_at_step is not None and args.hard_at_step < 0:
+        raise SystemExit(f"--hard-at-step MUST be >= 0, got {args.hard_at_step}")
     cfg = apply_overrides(cfg, overrides)
 
     seed = int(cfg.seed)
@@ -204,6 +230,31 @@ def main(argv: Optional[List[str]] = None) -> int:
     writer = JsonlMetricWriter(out_dir / "metrics.jsonl")
     state: Dict[str, object] = {"last_eval": {}}
 
+    # Stage-4 curriculum for the precision controller (docs/03 §14.6). The horizon is the hardening
+    # step when one was given, so `--temperature-final` is reached exactly as the mixture goes one-hot;
+    # otherwise it is the last step. Hardening is applied ONCE, not on every step: re-asserting it is
+    # harmless but reading it back as a per-step branch invites a stale-value bug.
+    tau_start = float(cfg.moe.precision_temperature)
+    tau_end = args.temperature_final
+    hard_at = args.hard_at_step
+    horizon = max(1, int(hard_at if hard_at is not None else cfg.training.max_steps))
+    if hard_at is not None and hard_at >= cfg.training.max_steps:
+        _LOGGER.warning(
+            "--hard-at-step %d is at or beyond max_steps %d, so this run never hardens",
+            hard_at, cfg.training.max_steps,
+        )
+    hardened = {"done": False}
+
+    def _apply_precision_stage(step: int) -> None:
+        """Move the controller along the stage ladder for this step (no-op when unconfigured)."""
+        if tau_end is not None:
+            fraction = min(1.0, step / horizon)
+            trainer.set_precision_stage(temperature=tau_start + (tau_end - tau_start) * fraction)
+        if hard_at is not None and step >= hard_at and not hardened["done"]:
+            trainer.set_precision_stage(hard=True)
+            hardened["done"] = True
+            _LOGGER.info("precision hardened at step %d: %s", step, trainer.precision_stage()["selected"])
+
     def on_step(step: int, metrics: Dict[str, float]) -> None:
         """Log metrics, run scheduled validation, and checkpoint (docs/03 §11).
 
@@ -211,6 +262,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             step: The current global optimizer step.
             metrics: The step's training metrics.
         """
+        # BEFORE logging, so the recorded telemetry describes the stage that produced the step.
+        _apply_precision_stage(step)
         writer.log({"step": step, "split": "train", **metrics})
         if eval_interval and step % eval_interval == 0:
             ev = trainer.evaluate(val_batches_factory(), max_batches=args.eval_batches)
@@ -239,7 +292,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     manifest = build_manifest(
         cfg, run_id=run_id, variant=cfg.variant, seed=seed,
         dataset_hash=meta.get("dataset_hash"), tokenizer_hash=meta.get("tokenizer_hash"),
-        final_metrics={**final_metrics, "steps": steps, "tokens_seen": tokens_seen, "wall_seconds": round(wall, 2)},
+        # The learned precision decision (tau, hard, per-expert selection, both cost conventions) is
+        # read off the model rather than reconstructed from config: config says what was ALLOWED, the
+        # controller says what was LEARNED.
+        model=trainer.model,
+        final_metrics={**final_metrics, "steps": steps, "tokens_seen": tokens_seen,
+                       "wall_seconds": round(wall, 2), **{f"stage_{k}": v for k, v in trainer.precision_stage().items() if k != "selected"}},
     )
     write_manifest(out_dir / "manifest.json", manifest)
     writer.close()

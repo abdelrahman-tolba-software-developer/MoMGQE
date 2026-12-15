@@ -70,14 +70,15 @@
 #     n_layers: 4
 #     d_model: 256
 #     n_heads: 4            # head_dim = d_model / n_heads = 64
-#     d_ff: 512             # SwiGLU hidden width, identical for both expert groups
+#     d_ff: 512             # SwiGLU hidden width, identical for EVERY expert (v2 is homogeneous)
 #     vocab_size: 16000     # placeholder inside the specified 8k-32k range
 #     context_length: 256
 #   moe:
-#     precise_experts: 2          # INT8 weights
-#     precise_weight_bits: 8      -> not a schema field; INT8 is 8 bits by definition
-#     ternary_experts: 8          # weights in {-1, 0, +1}
-#     ternary_values: [-1, 0, 1]  -> not a schema field; fixed by the ternary quantizer
+#     <int8 pool size>, <int8 weight bits>, <ternary pool size>, <ternary values>
+#                               -> REMOVED by v2. There is one homogeneous `num_experts` inventory
+#                                  and each expert's bits are LEARNED by the model-level
+#                                  PrecisionController, so no pool-count key survives. See docs/04
+#                                  §14 and docs/05 §13.
 #     ternary_nominal_bits: 1.585 -> quantization.ternary_nominal_bits
 #     ternary_packed_bits: 2      -> quantization.ternary_packed_bits
 #     top_k: 2                    # global over all 10 experts
@@ -91,7 +92,9 @@
 #   training:
 #     optimizer: AdamW             -> training.optim.optimizer (lowercase "adamw")
 #     master_weight_dtype: fp32
-#     aux_loss_coefficient: 0.01   -> moe.aux_loss_coefficient
+#     <the single auxiliary coefficient>: 0.01
+#                                  -> moe.balance_coefficient (renamed in v2: "auxiliary" no longer
+#                                     identifies which of the three terms it weights)
 #     schedule: warmup_then_cosine -> training.schedule.name
 #     random_seeds: 3              -> protocol constant (>= 3 seeds per variant), not a
 #                                     per-run config field; enforced by the run harness
@@ -106,7 +109,7 @@ model:
   n_layers: 4
   d_model: 256
   n_heads: 4            # head_dim = d_model / n_heads = 64
-  d_ff: 512             # SwiGLU hidden width, identical for both expert groups
+  d_ff: 512             # SwiGLU hidden width, identical for EVERY expert (v2 is homogeneous)
   vocab_size: 8000      # docs/02 §13 recommendation; README §3's 16000 is a placeholder
   context_length: 256
   rms_norm_eps: 1.0e-5  # unspecified in docs/01; conventional value, inside the sqrt
@@ -115,22 +118,39 @@ model:
   tie_word_embeddings: false   # structurally forbidden: INT8 embedding vs FP16 head
 
 moe:
-  precise_experts: 2          # INT8 weights, indices 0..precise_experts-1
-  ternary_experts: 8          # weights in {-1, 0, +1}, the remaining indices
-  top_k: 2                    # global over all 10 experts, never per group
-  router_precision: fp16
-  aggregation_precision: fp16
+  num_experts: 10             # one homogeneous inventory; precision is learned, not pooled
+  top_k: 2                    # global over all experts, never per group
+  router_hidden: 256          # d -> 256 -> 128 -> E, biases on all three (docs/05 §13.1)
+  router_hidden_2: 128
+  router_precision: fp16      # recorded policy; the MLP head itself runs FP32 (docs/05 §13.1)
+  aggregation_precision: fp16 # UNCHANGED from v1: the residual add stays on the byte-identical path
   router_input_dtype: fp32    # the reference implementation casts router input to FP32
   capacity_factor: null       # null = no capacity limit and no token dropping
-  aux_loss_coefficient: 0.01  # lambda_balance
+  balance_coefficient: 0.01   # lambda_balance; v1's single auxiliary coefficient, renamed
+  z_coefficient: 1.0e-3       # PLACEHOLDER (docs/03 §14.4 lists it as blocking); MUST be < balance
+  budget_coefficient: 1.0e-4  # PLACEHOLDER; sized so L_budget ~0.06% of L_ce ~ ln(8000) at step 0
+  precision_temperature: 2.0  # tau of P(b|e) = softmax(alpha_e / tau); annealable at runtime
+  precision_budget_target: 32.0   # B_target, in the SAME convention as precision_costs below
+  precision_costs: [2.0, 2.0, 4.0, 8.0]   # PHYSICAL bits: ternary, int2, int4, int8
+  # The theoretical vector is [1.585, 2.0, 4.0, 8.0] (log2(3) for ternary). docs/04 §14.7 forbids
+  # mixing the two inside one number, so both are reported side by side in the manifest rather than
+  # one being chosen. B_target = 32.0 is a PHYSICAL target: 8 int2 + 2 int8 = 32.
 
 quantization:
   weight_int8: symmetric_per_output_channel
-  activation_int8: symmetric_per_token
+  activation_int8: symmetric_per_token    # per-token INT8 for ALL FOUR learned precisions
   ternary_scale: absmean
   training_mode: fake_quant_ste
   ternary_eps: 1.0e-5   # design-doc Step 3 default; docs/04 §8.1 writes "e.g. 1e-8"
   int8_eps: 1.0e-8
+  uniform_eps: 1.0e-8   # per-output-channel floor of the int2/int4 scales
+  # Convention B (docs/04 §14.3): a b-bit two's-complement range is [-2^(b-1), 2^(b-1)-1], so the
+  # grid is ASYMMETRIC and the scale divisor is max(|qmin|,|qmax|) = 2 for int2, 8 for int4.
+  # A symmetric int2 grid [-1, 1] would be the ternary operator under another name.
+  int2_qmin: -2
+  int2_qmax: 1
+  int4_qmin: -8
+  int4_qmax: 7
   int8_weight_qmin: -127
   int8_weight_qmax: 127
   int8_act_qmin: -128
@@ -157,12 +177,16 @@ training:
   output_dir: artifacts/runs
   optim:
     optimizer: adamw
-    lr: 6.0e-4               # within the documented 3e-4..1e-3 range; MUST be swept
+    lr: 6.0e-4               # base rate; the per-group rates below are what actually get used
+    expert_lr: 2.0e-4        # docs/03 §14.6 - FP32 latent expert weights
+    router_lr: 1.0e-4        # docs/03 §14.6 - the MLP router head
+    precision_lr: 5.0e-3     # docs/03 §14.6 - alpha needs a much larger step, it starts at zero
     min_lr_ratio: 0.1        # min_lr = min_lr_ratio * lr
     betas: [0.9, 0.95]       # docs/03 §6.2 gives 0.95..0.999 for beta2
     eps: 1.0e-8
     weight_decay: 0.1
-    router_weight_decay: 0.1
+    router_weight_decay: 0.01     # docs/010 §10; v1 used 0.1
+    precision_weight_decay: 0.0   # REQUIRED 0.0: decay on alpha pulls it toward uniform precision
     grad_clip_max_norm: 1.0
   schedule:
     name: warmup_then_cosine

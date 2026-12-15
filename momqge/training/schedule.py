@@ -71,16 +71,22 @@ class WarmupCosineSchedule:
         return self.min_lr + (self.base_lr - self.min_lr) * cosine
 
     def apply(self, optimizer: torch.optim.Optimizer, step: int) -> float:
-        """Set every parameter group's LR to :meth:`lr_at` for ``step``.
+        """Scale every parameter group's LR by :meth:`lr_at` for ``step``.
+
+        Each group carries an ``lr_scale`` set at construction (``1.0`` when absent) so the
+        per-class learning-rate split of docs/03 §14.6 survives the schedule. Writing one absolute
+        ``lr`` to every group -- which is what a naive ``apply`` does -- silently collapses experts,
+        router and controller onto the same rate on the very first tick, and nothing downstream
+        notices.
 
         Args:
             optimizer: The AdamW optimizer to retune.
             step: The current optimizer step index.
 
         Returns:
-            The learning rate that was applied.
+            The base learning rate that was applied, before per-group scaling.
         """
         lr = self.lr_at(step)
         for group in optimizer.param_groups:
-            group["lr"] = lr
+            group["lr"] = lr * float(group.get("lr_scale", 1.0))
         return lr

@@ -295,22 +295,34 @@ class ModelConfig:
 
 @dataclass
 class MoEConfig:
-    """Expert inventory and router configuration for one MoE sublayer.
+    """Expert inventory, router geometry and the learned-precision coefficients.
 
-    The router is a single FP16 linear ``d -> E`` scoring ALL experts jointly, and
-    top-``k`` selection is global across both precision groups — never one per group
-    (docs/01 §9, docs/05). The precise group occupies indices ``0..precise_experts-1``
-    and the ternary group the remaining indices.
+    v2 (MoMQGE-LP) makes precision a *learned* property, so the two-pool split of v1 is gone: there
+    is one homogeneous inventory of ``num_experts`` identical experts, and a model-level
+    :class:`~momqge.models.precision.PrecisionController` decides each one's bits. The router is an
+    MLP ``d -> router_hidden -> router_hidden_2 -> E`` scoring ALL experts jointly, and top-``k``
+    selection is global -- never one per group (docs/05 §13.1).
+
+    Three coefficients weight the auxiliary terms alongside ``L_ce`` (docs/03 §14.4). They are
+    recorded here rather than hard-coded because docs/03 §14.4 lists their values as *blocking
+    decisions* still open to a sweep; the defaults below are placeholders chosen so that neither new
+    term dominates ``L_ce ~= ln(V) ~= 9`` at step 0.
     """
 
-    precise_experts: int = 2
-    ternary_experts: int = 8
+    num_experts: int = 10
     top_k: int = 2
+    router_hidden: int = 256
+    router_hidden_2: int = 128
     router_precision: Precision = "fp16"
     aggregation_precision: Precision = "fp16"
     router_input_dtype: Precision = "fp32"
     capacity_factor: float | None = None
-    aux_loss_coefficient: float = 0.01
+    balance_coefficient: float = 0.01
+    z_coefficient: float = 1e-3
+    budget_coefficient: float = 1e-4
+    precision_temperature: float = 2.0
+    precision_budget_target: float = 32.0
+    precision_costs: tuple[float, ...] = (2.0, 2.0, 4.0, 8.0)
 
     def __post_init__(self) -> None:
         """Validate the expert inventory.
@@ -320,36 +332,53 @@ class MoEConfig:
         """
         self._validate()
 
-    @property
-    def num_experts(self) -> int:
-        """Return ``E``, the total number of routed experts in a layer.
-
-        Returns:
-            ``precise_experts + ternary_experts``.
-        """
-        return self.precise_experts + self.ternary_experts
-
     def _validate(self) -> None:
         """Assert the invariants of this section.
 
         Raises:
             ValueError: If any invariant is violated.
         """
-        if self.precise_experts < 0:
-            raise ValueError(f"moe.precise_experts MUST be >= 0, got {self.precise_experts}")
-        if self.ternary_experts < 0:
-            raise ValueError(f"moe.ternary_experts MUST be >= 0, got {self.ternary_experts}")
         if self.num_experts < 1:
+            raise ValueError(f"moe.num_experts MUST be >= 1, got {self.num_experts}")
+        if not 1 <= self.top_k <= self.num_experts:
             raise ValueError(
-                f"moe.num_experts MUST be >= 1, got {self.num_experts} "
-                f"(precise={self.precise_experts}, ternary={self.ternary_experts})"
-            )
-        if self.top_k < 1:
-            raise ValueError(f"moe.top_k MUST be >= 1, got {self.top_k}")
-        if self.top_k > self.num_experts:
-            raise ValueError(
-                f"moe.top_k MUST be <= moe.num_experts, got top_k={self.top_k}, "
+                f"moe.top_k MUST be in [1, moe.num_experts], got top_k={self.top_k}, "
                 f"num_experts={self.num_experts}"
+            )
+        if self.router_hidden < 16 or self.router_hidden_2 < 16:
+            raise ValueError(
+                "moe.router_hidden and moe.router_hidden_2 MUST each be >= 16, got "
+                f"{self.router_hidden} and {self.router_hidden_2}"
+            )
+        if self.precision_temperature <= 0:
+            raise ValueError(
+                f"moe.precision_temperature MUST be > 0, got {self.precision_temperature}"
+            )
+        if len(self.precision_costs) != 4:
+            raise ValueError(
+                "moe.precision_costs MUST hold one entry per precision "
+                f"(ternary, int2, int4, int8), got {len(self.precision_costs)}"
+            )
+        if any(not isinstance(cost, (int, float)) for cost in self.precision_costs):
+            raise ValueError(
+                "moe.precision_costs MUST be four SCALARS, one per precision level. Precision is a "
+                f"property of an expert, never of a token: got {self.precision_costs!r}"
+            )
+        if any(float(cost) <= 0 for cost in self.precision_costs):
+            raise ValueError(
+                f"every moe.precision_costs entry MUST be > 0, got {self.precision_costs}"
+            )
+        if self.precision_budget_target <= 0:
+            raise ValueError(
+                f"moe.precision_budget_target MUST be > 0, got {self.precision_budget_target}"
+            )
+        # docs/05 §13.6: the z-loss is a conditioner, not an objective. If it outweighs the
+        # balancing term the router is optimized for flatness instead of for even load.
+        if self.z_coefficient >= self.balance_coefficient:
+            raise ValueError(
+                "moe.z_coefficient MUST be < moe.balance_coefficient so the z-loss conditions the "
+                f"logits rather than dominating the objective (got {self.z_coefficient} and "
+                f"{self.balance_coefficient})"
             )
         if self.capacity_factor is not None and not self.capacity_factor > 0:
             raise ValueError(
@@ -376,6 +405,11 @@ class QuantConfig:
     Bit conventions, which MUST NOT be mixed in one number: ``ternary_nominal_bits`` is
     the information-theoretic figure ``log2(3) ≈ 1.585``; ``ternary_packed_bits`` is the
     physical INT2 container width (2 bits).
+
+    The uniform grids follow convention B of docs/04 §14.3: a ``b``-bit two's-complement range
+    ``[-2**(b-1), 2**(b-1) - 1]``, so int2 is ``[-2, 1]`` and int4 is ``[-8, 7]``. A *symmetric*
+    int2 grid ``[-1, 1]`` would be the ternary operator with a different name -- the exact silent
+    degradation §14.3 warns about.
     """
 
     weight_int8: str = "symmetric_per_output_channel"
@@ -384,6 +418,11 @@ class QuantConfig:
     training_mode: str = "fake_quant_ste"
     ternary_eps: float = 1e-5
     int8_eps: float = 1e-8
+    uniform_eps: float = 1e-8
+    int2_qmin: int = -2
+    int2_qmax: int = 1
+    int4_qmin: int = -8
+    int4_qmax: int = 7
     int8_weight_qmin: int = -127
     int8_weight_qmax: int = 127
     int8_act_qmin: int = -128
@@ -408,20 +447,28 @@ class QuantConfig:
         Raises:
             ValueError: If any invariant is violated.
         """
-        if self.int8_weight_qmin >= self.int8_weight_qmax:
-            raise ValueError(
-                "quantization.int8_weight_qmin MUST be < quantization.int8_weight_qmax, got "
-                f"[{self.int8_weight_qmin}, {self.int8_weight_qmax}]"
-            )
-        if self.int8_act_qmin >= self.int8_act_qmax:
-            raise ValueError(
-                "quantization.int8_act_qmin MUST be < quantization.int8_act_qmax, got "
-                f"[{self.int8_act_qmin}, {self.int8_act_qmax}]"
-            )
+        for qmin_name, qmax_name, qmin, qmax in (
+            ("int2_qmin", "int2_qmax", self.int2_qmin, self.int2_qmax),
+            ("int4_qmin", "int4_qmax", self.int4_qmin, self.int4_qmax),
+            ("int8_weight_qmin", "int8_weight_qmax", self.int8_weight_qmin, self.int8_weight_qmax),
+            ("int8_act_qmin", "int8_act_qmax", self.int8_act_qmin, self.int8_act_qmax),
+        ):
+            if qmin >= qmax:
+                raise ValueError(
+                    f"quantization.{qmin_name} MUST be < quantization.{qmax_name}, got "
+                    f"[{qmin}, {qmax}]"
+                )
+            if qmin >= 0 or qmax <= 0:
+                raise ValueError(
+                    f"quantization.{qmin_name}/{qmax_name} MUST bracket zero, got "
+                    f"[{qmin}, {qmax}]"
+                )
         if self.ternary_eps <= 0:
             raise ValueError(f"quantization.ternary_eps MUST be > 0, got {self.ternary_eps}")
         if self.int8_eps <= 0:
             raise ValueError(f"quantization.int8_eps MUST be > 0, got {self.int8_eps}")
+        if self.uniform_eps <= 0:
+            raise ValueError(f"quantization.uniform_eps MUST be > 0, got {self.uniform_eps}")
         if self.ternary_nominal_bits <= 0:
             raise ValueError(
                 f"quantization.ternary_nominal_bits MUST be > 0, got {self.ternary_nominal_bits}"
@@ -434,20 +481,33 @@ class QuantConfig:
 
 @dataclass
 class OptimConfig:
-    """AdamW optimizer settings.
+    """AdamW optimizer settings, with a separate learning rate per parameter class.
 
     docs/03 §6.4: the optimizer updates the FP32 *latent* weight, never the quantized
     value, and optimizer states are FP32. docs/03 §6.5 and docs/04 §7: the learning rate
     MUST be swept per precision variant rather than assumed identical.
+
+    docs/03 §14.6 fixes three groups, because the controller's ``alpha`` starts at zero and needs a
+    much larger step than a weight to move a softmax at all: experts ``2e-4``, router ``1e-4``,
+    precision ``5e-3``. ``lr`` is the schedule ENVELOPE that the warmup/cosine curve ramps and
+    decays; each group multiplies it by ``own_rate / lr``, so the split survives every tick of the
+    cosine schedule. ``lr`` keeps its v1 name and meaning so existing overrides still apply.
+    ``precision_weight_decay`` MUST stay 0.0: weight decay on ``alpha`` pulls it toward
+    zero, which is toward *uniform* precision, so the optimizer would fight the objective it is
+    meant to serve.
     """
 
     optimizer: str = "adamw"
     lr: float = 6e-4
+    expert_lr: float = 2e-4
+    router_lr: float = 1e-4
+    precision_lr: float = 5e-3
     min_lr_ratio: float = 0.1
     betas: tuple[float, float] = (0.9, 0.95)
     eps: float = 1e-8
     weight_decay: float = 0.1
-    router_weight_decay: float = 0.1
+    router_weight_decay: float = 0.01
+    precision_weight_decay: float = 0.0
     grad_clip_max_norm: float = 1.0
 
     def __post_init__(self) -> None:
@@ -466,6 +526,16 @@ class OptimConfig:
         """
         if self.lr <= 0:
             raise ValueError(f"training.optim.lr MUST be > 0, got {self.lr}")
+        for name in ("expert_lr", "router_lr", "precision_lr"):
+            value = getattr(self, name)
+            if value <= 0:
+                raise ValueError(f"training.optim.{name} MUST be > 0, got {value}")
+        if self.precision_weight_decay != 0.0:
+            raise ValueError(
+                "training.optim.precision_weight_decay MUST be 0.0: decay on alpha pulls it toward "
+                f"a uniform precision distribution and cancels the budget objective (got "
+                f"{self.precision_weight_decay})"
+            )
 
 
 @dataclass
@@ -774,24 +844,24 @@ class RunConfig:
 def resolve_variant(cfg: RunConfig) -> RunConfig:
     """Return a copy of cfg with the MoE expert inventory set for variant A/B/C.
 
-    Bit accounting is PHYSICAL INT2 (2 bits per ternary symbol) as the primary convention
-    (docs/04 §9.3, docs/08 §7.3); information-theoretic accounting is a secondary
-    sensitivity check.
-      C (MoMQGE) : 2 INT8 experts + 8 ternary experts  -> 2*8 + 8*2 = 32 bit-units
-      A          : 16 ternary experts                   -> 16*2  = 32 bit-units
-      B          : 8 four-bit experts                   -> 8*4   = 32 bit-units
-    Under information-theoretic accounting the counts would be ~18 (A) and ~7 (B) against
-    C's 28.68 units, and none of the three budgets match exactly (docs/04 §9.3).
+    .. warning::
+       Under v2 the bits-per-weight of an expert are LEARNED, so the three variants are no longer
+       bit-matched by construction. The historical A/B/C arithmetic of docs/04 §9.3 --
+
+           C (MoMQGE) : 2 INT8 + 8 ternary -> 2*8 + 8*2 = 32 bit-units
+           A          : 16 ternary         -> 16*2 = 32 bit-units
+           B          : 8 four-bit         -> 8*4  = 32 bit-units
+
+       -- was a property of the *config*. It is now a property of a trained ``alpha``, and the only
+       honest statement of it is measured: read ``precision_dist`` out of the finished run and
+       compute the realized budget from it. These variants therefore differ in **expert count**
+       only; report the realized bits alongside them, never the nominal ones.
+
+      C (MoMQGE-LP): 10 experts, precision learned over {ternary, int2, int4, int8}
+      A            : 16 experts
+      B            : 8 experts
 
     Variant C is returned unchanged.
-
-    Variant B is only representable STRUCTURALLY at this stage. This scaffold models INT8
-    versus ternary experts only, so B is encoded as ``precise_experts=8,
-    ternary_experts=0`` — eight experts in the precise group. The physical 4-bit weight
-    quantizer that B's bit-matching actually requires is an ablation that is NOT
-    implemented here (docs/04 §9.3, docs/08 §9). B MUST NOT be reported as bit-matched to
-    C on the strength of this function: if the INT8 quantizer is wired to those eight
-    experts they cost 8*8 = 64 bit-units against C's 32.
 
     Args:
         cfg: The configuration to resolve.
@@ -806,9 +876,9 @@ def resolve_variant(cfg: RunConfig) -> RunConfig:
     if cfg.variant == "C":
         return cfg
     if cfg.variant == "A":
-        moe = replace(cfg.moe, precise_experts=0, ternary_experts=16)
+        moe = replace(cfg.moe, num_experts=16)
     elif cfg.variant == "B":
-        moe = replace(cfg.moe, precise_experts=8, ternary_experts=0)
+        moe = replace(cfg.moe, num_experts=8)
     else:
         raise ValueError(f"variant MUST be one of {get_args(Variant)}, got {cfg.variant!r}")
     return replace(cfg, moe=moe)

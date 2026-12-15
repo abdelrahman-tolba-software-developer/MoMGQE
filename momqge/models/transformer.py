@@ -24,8 +24,9 @@ from torch import Tensor, nn
 
 from momqge.config.schema import RunConfig
 from momqge.models.attention import CausalSelfAttention
-from momqge.models.moe import MoELayer
+from momqge.models.moe import LossTerms, MoELayer
 from momqge.models.norm import RMSNorm
+from momqge.models.precision import PrecisionController
 from momqge.models.rope import RoPE
 from momqge.quantization.layers import QuantEmbedding
 
@@ -35,9 +36,9 @@ __all__ = ["MoMQGE", "TransformerBlock", "build_model"]
 class TransformerBlock(nn.Module):
     """Pre-norm attention + MoE residual block.
 
-    Shapes: input ``[B, T, d_model]`` -> output ``[B, T, d_model]``. The block records its
-    last MoE auxiliary loss and routing telemetry on instance attributes so the model can
-    aggregate them without threading extra return values through every ``forward``.
+    Shapes: input ``[B, T, d_model]`` -> output ``[B, T, d_model]``. The block records its last MoE
+    losses and routing telemetry on instance attributes so the model can aggregate them without
+    threading extra return values through every ``forward``.
     """
 
     def __init__(
@@ -62,7 +63,7 @@ class TransformerBlock(nn.Module):
             rms_norm_eps: RMSNorm epsilon (inside the sqrt).
             quantize_attention: Whether Q/K/V/O use INT8 fake quantization.
             rope: Shared RoPE table, or ``None`` when positional encoding is disabled.
-            int8_eps: INT8 weight scale floor for attention and precise experts.
+            int8_eps: INT8 weight scale floor for the attention projections.
             act_eps: INT8 activation scale floor throughout the block.
             moe_kwargs: Keyword arguments forwarded to :class:`MoELayer`.
         """
@@ -78,23 +79,39 @@ class TransformerBlock(nn.Module):
         )
         self.norm_moe = RMSNorm(d_model, eps=rms_norm_eps)
         self.moe = MoELayer(d_model, d_ff, **(moe_kwargs or {}))
-        # Populated on every forward; read by the model to aggregate loss and telemetry.
-        self.last_aux_loss: Tensor = torch.zeros(())
-        self.last_metrics: Dict[str, float] = {}
+        # Populated on every forward; read by the model to aggregate loss and telemetry. The metrics
+        # are detached 0-dim tensors left on-device so a whole step costs one host transfer, not one
+        # per value.
+        self.last_losses: object = None
+        self.last_metrics: Dict[str, Tensor] = {}
 
-    def forward(self, x: Tensor, attention_mask: Tensor | None = None) -> Tensor:
+    def forward(
+        self, x: Tensor, attention_mask: Tensor | None = None, precision_probs: Tensor | None = None
+    ) -> Tensor:
         """Apply the two pre-norm residual sublayers.
 
         Args:
             x: Residual stream ``[B, T, d_model]``.
             attention_mask: Optional additive causal mask passed through to attention.
+            precision_probs: The model-level ``[E, 4]`` precision table. Required; it is threaded
+                down rather than read from a shared module so that the dependency is visible in the
+                signature.
 
         Returns:
             The updated residual stream ``[B, T, d_model]``.
+
+        Raises:
+            ValueError: If ``precision_probs`` is omitted.
         """
+        if precision_probs is None:
+            raise ValueError(
+                "TransformerBlock.forward requires precision_probs: the [E, 4] table from "
+                "MoMQGE.precision.probabilities()"
+            )
+        # v1's byte-identical path: unchanged arithmetic, unchanged order of the two adds.
         h = x + self.attn(self.norm_attn(x), attention_mask)
-        moe_out, aux_loss, metrics = self.moe(self.norm_moe(h))
-        self.last_aux_loss = aux_loss
+        moe_out, losses, metrics = self.moe(self.norm_moe(h), precision_probs)
+        self.last_losses = losses
         self.last_metrics = metrics
         return h + moe_out
 
@@ -119,8 +136,9 @@ class MoMQGE(nn.Module):
         rope: Optional[RoPE],
         embedding_kwargs: Dict[str, object],
         block_kwargs: Dict[str, object],
+        precision_kwargs: Optional[Dict[str, object]] = None,
     ) -> None:
-        """Assemble embedding, blocks, final norm, and untied head.
+        """Assemble embedding, blocks, final norm, untied head and the precision controller.
 
         Use :func:`build_model` rather than this constructor directly; the arguments are
         kept explicit so tests can build tiny variants without a full config.
@@ -137,6 +155,8 @@ class MoMQGE(nn.Module):
             rope: Shared RoPE table or ``None``.
             embedding_kwargs: ``quantize``/``eps`` control for the embedding layer.
             block_kwargs: Per-block keyword arguments (attention + MoE settings).
+            precision_kwargs: Keyword arguments for :class:`PrecisionController`; ``num_experts``
+                is taken from the block kwargs so the two can never disagree.
         """
         super().__init__()
         self.vocab_size = int(vocab_size)
@@ -163,6 +183,12 @@ class MoMQGE(nn.Module):
         self.ln_f = RMSNorm(self.d_model, eps=rms_norm_eps)
         # Untied FP16 LM head: a plain nn.Linear whose FP32 latent weight runs under autocast.
         self.lm_head = nn.Linear(self.d_model, self.vocab_size, bias=False)
+        # ONE controller for the whole model, not one per block (docs/01 §13.6 decision D1): it holds
+        # exactly `[E, 4]` learnable parameters and its `alpha` is initialized to zeros, which
+        # `_init_weights` deliberately leaves alone because it only touches nn.Linear instances.
+        moe_kwargs = block_kwargs.get("moe_kwargs") or {}
+        num_experts = int(moe_kwargs.get("num_experts", 10))
+        self.precision = PrecisionController(num_experts, **(precision_kwargs or {}))
         self.apply(self._init_weights)
 
     @staticmethod
@@ -183,7 +209,7 @@ class MoMQGE(nn.Module):
 
     def forward(
         self, input_ids: Tensor, attention_mask: Tensor | None = None
-    ) -> Tuple[Tensor, Tensor, Dict[str, float]]:
+    ) -> Tuple[Tensor, LossTerms, Dict[str, float]]:
         """Run the full model.
 
         Args:
@@ -191,38 +217,63 @@ class MoMQGE(nn.Module):
             attention_mask: Optional additive causal mask ``[B, 1, T, T]``.
 
         Returns:
-            ``(logits, aux_loss, metrics)``. ``logits`` is ``[B, T, V]``; ``aux_loss`` is the
-            SUM of the per-layer load-balancing losses (the training loop applies the
-            ``moe.aux_loss_coefficient`` weight, docs/05 §6.2); ``metrics`` averages the
-            routing telemetry across layers (``share_precise`` and ``max_violation``).
+            ``(logits, losses, metrics)``. ``logits`` is ``[B, T, V]``; ``losses`` is the
+            :class:`LossTerms` triple of UNWEIGHTED ``balance`` (summed over layers), ``z``
+            (averaged over layers) and ``budget`` (taken once from the model-level controller);
+            ``metrics`` averages the routing telemetry across layers and adds the controller's own.
+
+            The return stays a 3-tuple so :mod:`momqge.inference` and every existing caller can keep
+            unpacking ``logits, _, _ = model(ids)``.
         """
         if input_ids.size(-1) > self.context_length:
             raise ValueError(
                 f"sequence length {input_ids.size(-1)} exceeds context_length "
                 f"{self.context_length}"
             )
+        # ONE softmax over `alpha` per step, reused by every layer: the controller is model-level, so
+        # recomputing it per block would be wasted work and would let a block see a stale table.
+        probs = self.precision.probabilities()
         h = self.tok_emb(input_ids)
         for block in self.blocks:
-            h = block(h, attention_mask)
+            h = block(h, attention_mask, probs)
         logits = self.lm_head(self.ln_f(h))
 
-        aux_loss = torch.stack([block.last_aux_loss for block in self.blocks]).sum()
+        losses = LossTerms(
+            balance=torch.stack([b.last_losses.balance for b in self.blocks]).sum(),
+            # Averaged, not summed: `lambda_z` is then depth-independent (docs/05 §13.6 is silent).
+            z=torch.stack([b.last_losses.z for b in self.blocks]).mean(),
+            budget=self.precision.budget_loss(),
+        )
         metrics = self._aggregate_metrics()
-        return logits, aux_loss, metrics
+        return logits, losses, metrics
 
     def _aggregate_metrics(self) -> Dict[str, float]:
-        """Average the per-layer routing telemetry across blocks.
+        """Average the per-layer routing telemetry across blocks, then add the controller's.
 
         Returns:
-            A dict with ``share_precise`` and ``max_violation`` averaged over layers, plus
-            ``num_layers`` for transparency. Empty when no block has run yet.
+            Layer-averaged ``max_violation``, ``balance`` (the uniform-load reference),
+            ``balance_loss``, ``z``, ``share_high_precision`` and ``topk_gate_mean``, plus the
+            controller's own ``metrics()`` and ``num_layers``. ``aux_loss`` aliases ``balance_loss``
+            so v1's telemetry dashboards keep plotting (docs/05 §9). Empty when no block has run yet.
+
+        Every value crosses to the host ONCE. Each block contributes its per-layer telemetry as
+        detached 0-dim tensors; those are stacked into a single tensor, moved in one transfer, and
+        only then unpacked into floats. Calling ``.item()`` per value would synchronize the host
+        roughly thirty times per step and serialize the CPU against the device queue.
         """
         present = [b.last_metrics for b in self.blocks if b.last_metrics]
         if not present:
             return {}
-        keys = ("share_precise", "max_violation", "aux_loss")
-        metrics = {key: sum(m.get(key, 0.0) for m in present) / len(present) for key in keys}
+        keys = sorted(present[0])
+        # One host transfer for the whole bundle, instead of one per key per layer. The stack is
+        # [key, layer], so the mean is taken along the layer axis BEFORE `.tolist()`: calling
+        # `.tolist()` on the 2-D quotient would hand back a list of lists per key.
+        bundle = torch.stack([torch.stack([m[key].reshape(()) for m in present]) for key in keys])
+        means = bundle.float().mean(dim=1).tolist()
+        metrics: Dict[str, float] = {key: value for key, value in zip(keys, means)}
+        metrics["aux_loss"] = metrics["balance_loss"]
         metrics["num_layers"] = float(len(self.blocks))
+        metrics.update(self.precision.metrics())
         return metrics
 
 
@@ -266,13 +317,14 @@ def build_model(cfg: RunConfig) -> MoMQGE:
         "int8_eps": quant_cfg.int8_eps,
         "act_eps": quant_cfg.int8_eps,
         "moe_kwargs": {
-            "precise_experts": moe_cfg.precise_experts,
-            "ternary_experts": moe_cfg.ternary_experts,
+            "num_experts": moe_cfg.num_experts,
             "top_k": moe_cfg.top_k,
+            "router_hidden": moe_cfg.router_hidden,
+            "router_hidden_2": moe_cfg.router_hidden_2,
             "router_input_dtype": moe_cfg.router_input_dtype,
             "aggregation_precision": moe_cfg.aggregation_precision,
             "ternary_eps": quant_cfg.ternary_eps,
-            "int8_eps": quant_cfg.int8_eps,
+            "uniform_eps": quant_cfg.uniform_eps,
             "act_eps": quant_cfg.int8_eps,
         },
     }
@@ -292,4 +344,9 @@ def build_model(cfg: RunConfig) -> MoMQGE:
             "eps": quant_cfg.int8_eps,
         },
         block_kwargs=block_kwargs,
+        precision_kwargs={
+            "temperature": moe_cfg.precision_temperature,
+            "budget_target": moe_cfg.precision_budget_target,
+            "costs": moe_cfg.precision_costs,
+        },
     )

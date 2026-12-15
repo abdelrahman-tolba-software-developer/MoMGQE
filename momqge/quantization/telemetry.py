@@ -21,7 +21,7 @@ from torch import Tensor
 from torch.nn import Module
 
 from .invariants import assert_scales_finite_positive, ternary_symbol_histogram
-from .layers import BitLinear
+from .layers import PrecisionLinear
 from .ste import _work
 
 __all__ = [
@@ -106,7 +106,7 @@ def latent_weight_norm(w: Tensor) -> Tensor:
 
 
 def step0_ternary_health(model: Module) -> dict[str, Any]:
-    """Report the ternary symbol distribution of every :class:`BitLinear` in a model.
+    """Report the ternary symbol distribution of every ternary expert branch in a model.
 
     This is a required step-0 assertion (``docs/03`` §10.1, ``docs/04`` §14): if the latent weights
     are initialized too small relative to the ternary rounding threshold, every weight quantizes to
@@ -118,6 +118,13 @@ def step0_ternary_health(model: Module) -> dict[str, Any]:
     that expectation and is reported alongside every entry so a drifting distribution is easy to
     spot.
 
+    v2 has no dedicated ternary layer to filter on, so this walks
+    :class:`~momqge.quantization.layers.PrecisionLinear` and reads its *ternary branch* out of
+    :meth:`branch_reports` -- the same tensor the mixture consumes when the ternary slot carries all
+    the probability mass. The module deliberately refuses to return an empty report: an
+    ``isinstance`` filter that silently matches nothing would make this step-0 gate pass vacuously on
+    a model with no experts at all, which is worse than failing.
+
     Args:
         model: Any module; its submodules are walked with ``named_modules()``.
 
@@ -125,13 +132,20 @@ def step0_ternary_health(model: Module) -> dict[str, Any]:
         A dict keyed by module name. Each value holds ``histogram`` (the ``neg``/``zero``/``pos``
         fractions), ``nonzero_fraction``, ``zero_fraction``, ``scale``,
         ``expected_nonzero_fraction`` and the boolean ``healthy``.
+
+    Raises:
+        ValueError: If the model contains no :class:`PrecisionLinear`, i.e. nothing to report on.
     """
     report: dict[str, Any] = {}
     for name, module in model.named_modules():
-        if not isinstance(module, BitLinear):
+        if not isinstance(module, PrecisionLinear):
             continue
-        w_hat = module.dequantized_weight()
-        scale = module.weight_scale()
+        # PRECISION_CHOICES order puts ternary first; take it by name, not by index, so a future
+        # reordering of the branch tuple cannot silently switch this report to another grid.
+        branches = {branch_name: (w_hat, scale) for branch_name, w_hat, scale in module.branch_reports()}
+        if "ternary" not in branches:
+            continue
+        w_hat, scale = branches["ternary"]
         histogram = ternary_symbol_histogram(w_hat, scale)
         nonzero = histogram["neg"] + histogram["pos"]
         report[name] = {
@@ -142,4 +156,10 @@ def step0_ternary_health(model: Module) -> dict[str, Any]:
             "expected_nonzero_fraction": EXPECTED_GAUSSIAN_NONZERO_FRACTION,
             "healthy": nonzero > 0.0,
         }
+    if not report:
+        raise ValueError(
+            "step0_ternary_health found no PrecisionLinear modules, so it has nothing to assert. "
+            "An empty report here means the filter matched nothing -- a rename or a model built "
+            "without experts -- and reporting {} would let the step-0 health gate pass vacuously."
+        )
     return report
