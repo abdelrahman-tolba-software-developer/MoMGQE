@@ -378,6 +378,37 @@ def _parameter_accounting(model: object, config: object) -> Dict[str, object]:
     return _plain(accounting)
 
 
+def _run_device(config: object, model: object) -> object:
+    """Return the device the run actually trained on, for the hardware record (docs/03 §11.3).
+
+    ``resolve_device("auto")`` answers a different question -- "what WOULD this machine pick?" --
+    so using it here records a device the run never used whenever ``training.device`` was explicit
+    (a CPU run on a Mac with MPS available gets labelled ``mps``). docs/03 §11.3 records hardware
+    precisely because bit-level reproduction is hardware-dependent, so a wrong device string
+    invalidates the audit trail rather than merely cosmeticising it.
+
+    Precedence is: the live parameter device (the truth after ``Module.to``), then the resolved
+    ``training.device``, then ``"auto"``.
+
+    Args:
+        config: The resolved :class:`RunConfig`, or a placeholder when unavailable.
+        model: The trained model, or an empty mapping when unavailable.
+
+    Returns:
+        A :class:`torch.device` suitable for :func:`describe_hardware`.
+    """
+    parameters = getattr(model, "parameters", None)
+    if callable(parameters):
+        try:
+            first = next(iter(parameters()), None)
+        except TypeError:  # pragma: no cover - defensive: a non-iterable parameter stream
+            first = None
+        if first is not None:
+            return first.device
+    spec = getattr(getattr(config, "training", None), "device", None)
+    return resolve_device(str(spec)) if spec else resolve_device("auto")
+
+
 def build_manifest(
     config: object,
     *,
@@ -416,7 +447,7 @@ def build_manifest(
         "variant": variant,
         "seed": int(seed),
         "created_at": datetime.now(timezone.utc).isoformat(),
-        "hardware": describe_hardware(resolve_device("auto")),
+        "hardware": describe_hardware(_run_device(config, model if model is not None else {})),
         "library_versions": _library_versions(),
         "tokenizer_hash": tokenizer_hash,
         "dataset_hash": dataset_hash,

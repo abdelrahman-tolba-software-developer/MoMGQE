@@ -70,6 +70,24 @@ def test_manifest_records_provenance(tmp_path) -> None:
     assert manifest["final_metrics"]["val_ppl"] == 12.3
 
 
+def test_manifest_records_the_device_the_run_used() -> None:
+    """The hardware field names the run's device, not whatever ``auto`` would pick (docs/03 §11.3).
+
+    Regression: ``build_manifest`` used ``resolve_device("auto")``, so an explicit ``--device cpu``
+    run on a machine with MPS available was recorded as an ``mps`` run -- a false statement in the
+    field that exists to make bit-level reproduction auditable.
+    """
+    cfg = _tiny_cfg(vocab_size=VOCAB, context_length=16)
+    model = torch.nn.Module()
+    # ``meta`` is a device no resolver would ever auto-select, so the assertion is host-independent.
+    model.weight = torch.nn.Parameter(torch.empty(4, device="meta"))
+    assert build_manifest(cfg, run_id="r-d1", variant="C", seed=0, model=model)["hardware"]["device"] == "meta"
+
+    # Without a model to inspect, the resolved config must still win over the host default.
+    cfg.training.device = "cpu"
+    assert build_manifest(cfg, run_id="r-d2", variant="C", seed=0)["hardware"]["device"] == "cpu"
+
+
 # --------------------------------------------------------------------------- #
 # v2 checkpoint contract (plan §13): the format gate and the controller state
 # --------------------------------------------------------------------------- #

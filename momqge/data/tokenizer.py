@@ -20,8 +20,10 @@ Both backends MUST satisfy the properties the experiment depends on:
   unanswerable, so this is a MUST, not a preference;
 * reserved ids for ``<pad>`` / ``<bos>`` / ``<eos>`` that ordinary text can never produce
   (docs/02 §14);
-* no ``<unk>`` and no out-of-vocabulary symbols: the 256-byte base alphabet covers
-  arbitrary Unicode and code (docs/02 §13).
+* no out-of-vocabulary symbols: the 256-byte base alphabet covers arbitrary Unicode and code
+  (docs/02 §13). The SentencePiece backend still CARRIES an ``<unk>`` id, because its BPE
+  trainer requires the symbol, but byte fallback makes it unreachable — see
+  :func:`default_sentencepiece_train_args`;
 
 No task-type markers exist in either backend: RQ2 asks whether the router can specialize
 *without* explicit task labels, so a ``<arith>``-style marker would answer a weaker question
@@ -818,8 +820,16 @@ def default_sentencepiece_train_args(vocab_size: int = 8000) -> Dict[str, Any]:
     The arguments implement byte-level BPE with NFKC off, whitespace preserved, digits
     force-split, and ``<pad>`` / ``<bos>`` / ``<eos>`` plus the ten digit symbols reserved
     as user-defined symbols so that no merge can ever produce them (docs/02 §14).
-    ``unk_id=-1`` removes ``<unk>`` entirely: the 256-byte base alphabet makes it
-    unnecessary.
+
+    RECORDED DEVIATION from docs/02 §13 ("no ``<unk>`` token at all"). SentencePiece's BPE
+    trainer cannot express it: the ``<unk>`` symbol is required for every ``model_type`` except
+    ``char``, so ``unk_id=-1`` aborts with ``<unk> must be defined.`` The symbol therefore
+    EXISTS in the artifact, at ``unk_id=3`` — ids 0/1/2 are already pad/bos/eos, and reusing one
+    of them aborts on an ``insert_id`` collision instead. The behavioural half of the requirement
+    still holds: with ``byte_fallback=True`` and ``character_coverage=1.0`` every input byte is
+    representable, so ``<unk>`` is never emitted for ordinary text, which is what
+    :meth:`SentencePieceTokenizer._verify_contract` asserts. The id MUST be held identical across
+    variants A, B, and C: it does not change the merges, but it does shift the packed uint16 ids.
 
     Args:
         vocab_size: Target ``V``. docs/02 §13 recommends 8000.
@@ -840,7 +850,7 @@ def default_sentencepiece_train_args(vocab_size: int = 8000) -> Dict[str, Any]:
         "bos_piece": BOS_TOKEN,
         "eos_id": 2,
         "eos_piece": EOS_TOKEN,
-        "unk_id": -1,
+        "unk_id": 3,
         "add_dummy_prefix": False,
         "treat_whitespace_as_suffix": False,
         "hard_vocab_limit": False,
@@ -852,8 +862,9 @@ def default_sentencepiece_train_args(vocab_size: int = 8000) -> Dict[str, Any]:
 # are dropped one at a time, and the drop MUST be recorded (the caller reports the returned
 # list). The arguments that carry the digit-splitting and reservation requirements are
 # deliberately absent: dropping them would silently change what the experiment measures.
+# `unk_id` is absent too, and not because it is safe to drop: omitting it falls back to 0,
+# which collides with the `pad_id=0` reservation and turns a clear error into a confusing one.
 _OPTIONAL_SP_ARGS: Tuple[str, ...] = (
-    "unk_id",
     "treat_whitespace_as_suffix",
     "hard_vocab_limit",
     "normalization_rule_name",
